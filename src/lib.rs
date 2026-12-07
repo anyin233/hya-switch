@@ -42,12 +42,16 @@ const SERVICE_HANDLE: u64 = 1;
 const HOOK_HANDLE: u64 = 2;
 const API_HANDLE: u64 = 3;
 const OBSERVE_CONDUIT_NAME: &str = "observations";
+const MAX_CAS_CONFLICTS: usize = 8;
 
 type Reply<M> = Result<Packet<M, AttachmentData>, CallError>;
 
 #[derive(Default)]
 struct Shared {
     engine: Mutex<PoolEngine>,
+    /// Serializes all `BundleStorage` loads and CAS flushes within this generation so
+    /// concurrent hooks, observe-conduit batches, and API mutations never race each other.
+    flush_lock: tokio::sync::Mutex<()>,
     observe_conduit_id: Mutex<Option<u64>>,
     started: Mutex<bool>,
 }
@@ -572,7 +576,10 @@ impl SwitchBundle {
                 .update_policy(&provider, mode, sticky_session, disabled);
         }
 
-        persist_state(ctx, &self.shared).await?;
+        if let Err(e) = persist_state(ctx, &self.shared).await {
+            let (code, msg) = storage_err_response("failed to persist pool policy", &e);
+            return Ok((code, json!({ "error": msg })));
+        }
 
         let listed = ctx
             .host()
@@ -694,7 +701,12 @@ impl SwitchBundle {
             Err(e) => return Ok(cli_err(e)),
         };
         self.shared.engine().set_mode(&provider, mode);
-        persist_state(ctx, &self.shared).await?;
+        if let Err(e) = persist_state(ctx, &self.shared).await {
+            return Ok(cli_err(format!(
+                "failed to persist pool mode: {}",
+                e.message
+            )));
+        }
         let payload = json!({ "provider": provider, "mode": mode.as_str() });
         Ok(if as_json {
             cli_ok_json(&payload)
@@ -739,7 +751,12 @@ impl SwitchBundle {
             cand.label.as_deref(),
             enabled,
         );
-        persist_state(ctx, &self.shared).await?;
+        if let Err(e) = persist_state(ctx, &self.shared).await {
+            return Ok(cli_err(format!(
+                "failed to persist pool state: {}",
+                e.message
+            )));
+        }
         let name = display_name(cand);
         let payload = json!({
             "provider": provider,
@@ -855,7 +872,7 @@ impl SwitchBundle {
         );
         persist_state(ctx, &self.shared)
             .await
-            .map_err(|e| (500, format!("failed to persist pool state: {}", e.message)))?;
+            .map_err(|e| storage_err_response("failed to persist pool state", &e))?;
 
         Ok(json!({
             "provider": provider,
@@ -911,7 +928,7 @@ impl SwitchBundle {
             .reset_cooldown(provider, resolved_id.as_deref());
         persist_state(ctx, &self.shared)
             .await
-            .map_err(|e| (500, format!("failed to persist state: {}", e.message)))?;
+            .map_err(|e| storage_err_response("failed to persist state", &e))?;
 
         Ok(json!({
             "provider": provider,
@@ -965,20 +982,16 @@ impl SwitchBundle {
                 .await
                 .map_err(|e| (500, format!("probe failed: {}", e.message)))?;
             let now_ms = now_millis();
-            {
-                let mut eng = self.shared.engine();
-                eng.state
-                    .account_mut(provider, &cand.account_id)
-                    .record_probe(
-                        now_ms,
-                        probe.ok,
-                        probe.http_status,
-                        probe.latency_ms,
-                        probe.error.clone(),
-                        &policy,
-                    );
-                eng.dirty = true;
-            }
+            self.shared.engine().record_probe(
+                provider,
+                &cand.account_id,
+                now_ms,
+                probe.ok,
+                probe.http_status,
+                probe.latency_ms,
+                probe.error.clone(),
+                policy.clone(),
+            );
             outcomes.push(AccountProbeOutcome {
                 provider: provider.to_owned(),
                 account_id: cand.account_id.clone(),
@@ -990,12 +1003,9 @@ impl SwitchBundle {
                 error: probe.error,
             });
         }
-        persist_state(ctx, &self.shared).await.map_err(|e| {
-            (
-                500,
-                format!("failed to persist probe results: {}", e.message),
-            )
-        })?;
+        persist_state(ctx, &self.shared)
+            .await
+            .map_err(|e| storage_err_response("failed to persist probe results", &e))?;
         Ok(outcomes)
     }
 }
@@ -1083,19 +1093,40 @@ fn apply_conduit_record(shared: &Shared, payload: &[u8], encoding: u32, now_ms: 
     }
 }
 
+fn state_key() -> h::StateKey {
+    h::StateKey {
+        bundle: BUNDLE_ID.into(),
+        scope: STORAGE_SCOPE.into(),
+        key: STORAGE_KEY.into(),
+    }
+}
+
+fn storage_err_response(prefix: &str, err: &CallError) -> (u32, String) {
+    let status = if matches!(err.code, STATUS_ABORTED | STATUS_FAILED_PRECONDITION) {
+        409
+    } else {
+        500
+    };
+    let detail = if err.message.is_empty() {
+        format!("storage status {}", err.code)
+    } else {
+        err.message.clone()
+    };
+    (status, format!("{prefix}: {detail}"))
+}
+
 /// Lazily load persisted pool state from `host.BundleStorage` once per generation.
 async fn ensure_loaded(ctx: &CallContext<'_>, shared: &Shared) {
     if shared.engine().loaded_from_storage {
         return;
     }
-    let key = h::StateKey {
-        bundle: BUNDLE_ID.into(),
-        scope: STORAGE_SCOPE.into(),
-        key: STORAGE_KEY.into(),
-    };
+    let _guard = shared.flush_lock.lock().await;
+    if shared.engine().loaded_from_storage {
+        return;
+    }
     match ctx
         .host()
-        .call(bundle_storage::GET_STATE, Packet::new(key))
+        .call(bundle_storage::GET_STATE, Packet::new(state_key()))
         .await
     {
         Ok(reply) => {
@@ -1105,9 +1136,10 @@ async fn ensure_loaded(ctx: &CallContext<'_>, shared: &Shared) {
                     if let Ok(Some(remote)) =
                         decode_body::<_, PersistedPoolState>(&reply, &entry.value)
                     {
-                        eng.state.merge_remote(&remote);
+                        eng.rebase_on_remote(remote, entry.version);
+                    } else {
+                        eng.state_version = entry.version;
                     }
-                    eng.state_version = entry.version;
                 }
                 eng.loaded_from_storage = true;
             }
@@ -1118,62 +1150,73 @@ async fn ensure_loaded(ctx: &CallContext<'_>, shared: &Shared) {
     }
 }
 
-/// Persist dirty state to `host.BundleStorage` using optimistic CAS (`expected_version`).
+/// Persist dirty state to `host.BundleStorage` using serialized optimistic CAS (`expected_version`)
+/// with mutation-generation tracking and pending-operation replay on conflict.
 async fn persist_state(ctx: &CallContext<'_>, shared: &Shared) -> Result<(), CallError> {
-    for _ in 0..4 {
-        let (snapshot, version, dirty) = {
+    let _guard = shared.flush_lock.lock().await;
+    let mut conflicts = 0usize;
+
+    loop {
+        let (snapshot, version, snapshot_gen) = {
             let eng = shared.engine();
-            (eng.state.clone(), eng.state_version, eng.dirty)
+            if !eng.is_dirty() {
+                return Ok(());
+            }
+            (eng.state.clone(), eng.state_version, eng.mutation_gen)
         };
-        if !dirty {
-            return Ok(());
-        }
+
         let mut pkt = Packet::new(h::PutStateRequest {
-            key: Some(h::StateKey {
-                bundle: BUNDLE_ID.into(),
-                scope: STORAGE_SCOPE.into(),
-                key: STORAGE_KEY.into(),
-            }),
+            key: Some(state_key()),
             value: None,
             expected_version: Some(version),
         });
         pkt.message.value = Some(attach_json(&mut pkt, &snapshot)?);
+
         match ctx.host().call(bundle_storage::PUT_STATE, pkt).await {
             Ok(reply) => {
                 let mut eng = shared.engine();
-                if let Some(entry) = reply.message.entry {
-                    eng.state_version = entry.version;
+                let new_version = reply
+                    .message
+                    .entry
+                    .map_or(version.saturating_add(1), |e| e.version);
+                eng.mark_flushed(snapshot_gen, new_version);
+                if !eng.is_dirty() {
+                    return Ok(());
                 }
-                eng.dirty = false;
-                return Ok(());
+                // Additional mutations arrived while `PutState` was awaited; flush them next.
+                conflicts = 0;
             }
             Err(e) if matches!(e.code, STATUS_ABORTED | STATUS_FAILED_PRECONDITION) => {
-                // CAS conflict: re-read remote state, merge, and retry.
-                let key = h::StateKey {
-                    bundle: BUNDLE_ID.into(),
-                    scope: STORAGE_SCOPE.into(),
-                    key: STORAGE_KEY.into(),
-                };
-                if let Ok(reply) = ctx
+                conflicts += 1;
+                if conflicts >= MAX_CAS_CONFLICTS {
+                    let detail = if e.message.is_empty() {
+                        format!("status {}", e.code)
+                    } else {
+                        e.message
+                    };
+                    let mut err = CallError::from(e.code);
+                    err.message = format!(
+                        "CAS conflict persisted after {MAX_CAS_CONFLICTS} attempts: {detail}"
+                    );
+                    return Err(err);
+                }
+                // Re-read latest remote state and replay all un-flushed pending ops onto it.
+                let reply = ctx
                     .host()
-                    .call(bundle_storage::GET_STATE, Packet::new(key))
-                    .await
-                {
-                    let mut eng = shared.engine();
-                    if let Some(ref entry) = reply.message.entry {
-                        if let Ok(Some(remote)) =
-                            decode_body::<_, PersistedPoolState>(&reply, &entry.value)
-                        {
-                            eng.state.merge_remote(&remote);
-                        }
-                        eng.state_version = entry.version;
-                    }
+                    .call(bundle_storage::GET_STATE, Packet::new(state_key()))
+                    .await?;
+                let mut eng = shared.engine();
+                if let Some(ref entry) = reply.message.entry {
+                    let remote = decode_body::<_, PersistedPoolState>(&reply, &entry.value)?
+                        .unwrap_or_default();
+                    eng.rebase_on_remote(remote, entry.version);
+                } else {
+                    eng.rebase_on_remote(PersistedPoolState::default(), 0);
                 }
             }
             Err(e) => return Err(e),
         }
     }
-    Ok(())
 }
 
 /// Live-reload `~/.config/hya/bundles/anyin233/switch.toml` via `CatalogReader.BundleConfig`.
@@ -1243,3 +1286,259 @@ fn flag_arg(args: &Value, key: &str) -> bool {
 }
 
 hya_bundle_sdk::export_native_bundle_v3!(SwitchBundle, id = "anyin233/switch", version = "0.1.0");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hya_bundle_sdk::test_host::TestHost;
+
+    async fn read_persisted(host: &TestHost) -> (PersistedPoolState, u64) {
+        let ctx = host.context();
+        let reply = ctx
+            .host()
+            .call(bundle_storage::GET_STATE, Packet::new(state_key()))
+            .await
+            .unwrap();
+        let entry = reply.message.entry.as_ref().expect("state entry present");
+        let decoded = decode_body::<_, PersistedPoolState>(&reply, &entry.value)
+            .unwrap()
+            .unwrap();
+        (decoded, entry.version)
+    }
+
+    #[tokio::test]
+    async fn cas_conflict_replays_independent_counter_increments_and_field_edits() {
+        let host = TestHost::new(BUNDLE_ID);
+        let ctx = host.context();
+
+        // Seed base version 1 with 10 requests and 100 input tokens on account "1"
+        let seed_shared = Shared::default();
+        {
+            let mut eng = seed_shared.engine();
+            for i in 0..10 {
+                eng.observe_attempt(
+                    &b::ProviderAttemptObservation {
+                        root_session: "seed".into(),
+                        agent: None,
+                        provider: "anthropic".into(),
+                        model: "anthropic/claude".into(),
+                        account_id: "1".into(),
+                        outcome: "ok".into(),
+                        http_status: Some(200),
+                        retry_after_secs: None,
+                        latency_ms: 20,
+                        input_tokens: Some(10),
+                        output_tokens: Some(5),
+                        error_class: None,
+                        attempt_id: format!("seed-{i}"),
+                    },
+                    1_000 + i,
+                );
+            }
+        }
+        persist_state(&ctx, &seed_shared).await.unwrap();
+        let (base, ver) = read_persisted(&host).await;
+        assert_eq!(ver, 1);
+        assert_eq!(base.account("anthropic", "1").unwrap().total_requests, 10);
+        assert_eq!(base.account("anthropic", "1").unwrap().tokens_in, 100);
+
+        // Two independent instances load version 1 concurrently
+        let writer_a = Shared::default();
+        let writer_b = Shared::default();
+        ensure_loaded(&ctx, &writer_a).await;
+        ensure_loaded(&ctx, &writer_b).await;
+        assert_eq!(writer_a.engine().state_version, 1);
+        assert_eq!(writer_b.engine().state_version, 1);
+
+        // Writer A records +1 request (+50 tokens_in), sets mode=RoundRobin, disables "primary"
+        {
+            let mut eng = writer_a.engine();
+            eng.observe_attempt(
+                &b::ProviderAttemptObservation {
+                    root_session: "sa".into(),
+                    agent: None,
+                    provider: "anthropic".into(),
+                    model: "anthropic/claude".into(),
+                    account_id: "1".into(),
+                    outcome: "ok".into(),
+                    http_status: Some(200),
+                    retry_after_secs: None,
+                    latency_ms: 30,
+                    input_tokens: Some(50),
+                    output_tokens: Some(20),
+                    error_class: None,
+                    attempt_id: "att-a".into(),
+                },
+                2_000,
+            );
+            eng.set_mode("anthropic", PoolMode::RoundRobin);
+            eng.set_account_enabled("anthropic", "1", Some("primary"), false);
+        }
+        persist_state(&ctx, &writer_a).await.unwrap();
+
+        // Writer B (still at version 1!) records +1 request (+30 tokens_in), sets sticky=false,
+        // and disables "backup" — triggers a CAS conflict against version 2, then rebases & replays!
+        {
+            let mut eng = writer_b.engine();
+            eng.observe_attempt(
+                &b::ProviderAttemptObservation {
+                    root_session: "sb".into(),
+                    agent: None,
+                    provider: "anthropic".into(),
+                    model: "anthropic/claude".into(),
+                    account_id: "1".into(),
+                    outcome: "ok".into(),
+                    http_status: Some(200),
+                    retry_after_secs: None,
+                    latency_ms: 35,
+                    input_tokens: Some(30),
+                    output_tokens: Some(15),
+                    error_class: None,
+                    attempt_id: "att-b".into(),
+                },
+                2_100,
+            );
+            eng.update_policy("anthropic", None, Some(false), None);
+            eng.set_account_enabled("anthropic", "2", Some("backup"), false);
+        }
+        persist_state(&ctx, &writer_b).await.unwrap();
+
+        let (final_state, final_ver) = read_persisted(&host).await;
+        assert_eq!(final_ver, 3);
+        let h1 = final_state.account("anthropic", "1").unwrap();
+        // Both independent increments preserved (10 + 1 + 1 = 12, 100 + 50 + 30 = 180)
+        assert_eq!(h1.total_requests, 12);
+        assert_eq!(h1.tokens_in, 180);
+        assert_eq!(h1.tokens_out, 85);
+
+        // Both independent override fields and independent account disables preserved
+        let ov = final_state.overrides.get("anthropic").unwrap();
+        assert_eq!(ov.mode, Some(PoolMode::RoundRobin));
+        assert_eq!(ov.sticky_session, Some(false));
+        let disabled = ov.disabled.as_ref().unwrap();
+        assert!(disabled.contains(&"primary".to_owned()));
+        assert!(disabled.contains(&"backup".to_owned()));
+        assert!(!writer_b.engine().is_dirty());
+        assert_eq!(writer_b.engine().pending_ops_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn concurrent_mutation_during_flush_keeps_dirty_and_commits_followup() {
+        let host = TestHost::new(BUNDLE_ID);
+        let ctx = host.context();
+        let shared = Shared::default();
+        shared.engine().loaded_from_storage = true;
+
+        // Record gen 1 and simulate snapshot at gen 1 being committed while gen 2 arrives in-flight
+        shared
+            .engine()
+            .set_mode("openai", PoolMode::LeastRecentlyUsed);
+        let snap_gen = shared.engine().mutation_gen;
+        assert_eq!(snap_gen, 1);
+
+        // New mutation arrives before `mark_flushed(1, 1)` runs
+        shared
+            .engine()
+            .update_policy("openai", None, Some(false), None);
+        assert_eq!(shared.engine().mutation_gen, 2);
+
+        // Committing gen 1 must NOT clear gen 2 or mark clean
+        shared.engine().mark_flushed(snap_gen, 0);
+        assert!(shared.engine().is_dirty());
+        assert_eq!(shared.engine().pending_ops_len(), 1);
+        assert_eq!(shared.engine().flushed_gen, 1);
+
+        // Next persist_state flushes the remaining gen 2 cleanly
+        persist_state(&ctx, &shared).await.unwrap();
+        assert!(!shared.engine().is_dirty());
+        assert_eq!(shared.engine().pending_ops_len(), 0);
+        assert_eq!(shared.engine().flushed_gen, 2);
+
+        let (persisted, _) = read_persisted(&host).await;
+        let ov = persisted.overrides.get("openai").unwrap();
+        assert_eq!(ov.mode, Some(PoolMode::LeastRecentlyUsed));
+        assert_eq!(ov.sticky_session, Some(false));
+    }
+
+    #[tokio::test]
+    async fn exhausted_cas_conflicts_return_explicit_error_to_api_and_cli() {
+        let host = TestHost::new(BUNDLE_ID);
+        let ctx = host.context();
+        let bundle = SwitchBundle::new();
+        bundle.shared.engine().loaded_from_storage = true;
+
+        // Script MAX_CAS_CONFLICTS consecutive STATUS_FAILED_PRECONDITION errors on PUT_STATE
+        let cas_err = || {
+            let mut e = CallError::from(STATUS_FAILED_PRECONDITION);
+            e.message = "version mismatch".into();
+            e
+        };
+        for _ in 0..MAX_CAS_CONFLICTS {
+            host.script(bundle_storage::PUT_STATE, Err(cas_err()))
+                .unwrap();
+        }
+
+        // Direct persist_state must return Err(STATUS_FAILED_PRECONDITION)
+        bundle
+            .shared
+            .engine()
+            .set_mode("anthropic", PoolMode::Manual);
+        let err = persist_state(&ctx, &bundle.shared)
+            .await
+            .expect_err("exhausted CAS retries must return Err");
+        assert_eq!(err.code, STATUS_FAILED_PRECONDITION);
+        assert!(err.message.contains("CAS conflict persisted"));
+        // Uncommitted ops remain queued rather than silently dropped
+        assert!(bundle.shared.engine().is_dirty());
+
+        // CLI mutation (`cli_mode`) must report non-zero exit_code instead of acknowledging success
+        for _ in 0..MAX_CAS_CONFLICTS {
+            host.script(bundle_storage::PUT_STATE, Err(cas_err()))
+                .unwrap();
+        }
+        let mut req = Packet::new(b::HandleRequest {
+            api: "cli_mode".into(),
+            ..Default::default()
+        });
+        req.message.body = Some(
+            attach_json(
+                &mut req,
+                &json!({ "args": { "provider": "anthropic", "mode": "round_robin" } }),
+            )
+            .unwrap(),
+        );
+        let (status, payload) = bundle.cli_mode(&ctx, &req).await.unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(payload["exit_code"], 1);
+        assert!(
+            payload["stderr"]
+                .as_str()
+                .unwrap_or("")
+                .contains("CAS conflict persisted")
+        );
+
+        // REST policy mutation (`api_provider_policy`) must return HTTP 409 Conflict
+        for _ in 0..MAX_CAS_CONFLICTS {
+            host.script(bundle_storage::PUT_STATE, Err(cas_err()))
+                .unwrap();
+        }
+        let mut rest_req = Packet::new(b::HandleRequest {
+            api: "provider_policy".into(),
+            ..Default::default()
+        });
+        rest_req
+            .message
+            .path_params
+            .insert("provider".into(), "anthropic".into());
+        rest_req.message.body =
+            Some(attach_json(&mut rest_req, &json!({ "sticky_session": false })).unwrap());
+        let (http_status, body) = bundle.api_provider_policy(&ctx, &rest_req).await.unwrap();
+        assert_eq!(http_status, 409);
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("CAS conflict persisted")
+        );
+    }
+}

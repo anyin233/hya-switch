@@ -1,51 +1,116 @@
 //! Multi-account scheduling engine (`manual` | `failover` | `round_robin` | `least_recently_used`)
 //! with prompt-cache `sticky_session` affinity and failover deduplication.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
+use hya_bundle_sdk::provider_account_pool_exhausted;
 use hya_bundle_sdk::wire::bundle::{
     AccountCandidate, ProviderAccountSelectInput, ProviderAccountSelectOutcome,
     ProviderAttemptObservation,
 };
 
 use crate::config::{EffectivePolicy, PoolMode, SwitchConfig};
-use crate::health::PersistedPoolState;
+use crate::health::{PendingOp, PersistedPoolState};
 
 const MAX_STICKY_ENTRIES: usize = 1024;
-const FAILOVER_DEDUP_WINDOW_MS: u64 = 10_000;
-
-/// Dedup entry linking a failure observed synchronously in `provider.select_account(attempt > 0)`
-/// to the matching async `provider.attempt` conduit record so counters aren't double-incremented.
-#[derive(Clone, Debug)]
-struct PendingFailureDedup {
-    provider: String,
-    account_id: String,
-    http_status: Option<u32>,
-    recorded_at_ms: u64,
-}
+const MAX_RECORDED_FAILURE_ATTEMPTS: usize = 2048;
 
 /// Core in-memory pool engine combining persisted health/overrides with ephemeral
-/// session stickiness and round-robin cursors.
+/// session stickiness, LRU dispatch reservation, and round-robin cursors.
 #[derive(Debug, Default)]
 pub struct PoolEngine {
     pub state: PersistedPoolState,
     pub state_version: u64,
     pub loaded_from_storage: bool,
-    pub dirty: bool,
     pub config: SwitchConfig,
     pub config_error: Option<String>,
+    /// Monotonic generation incremented on every persisted state mutation.
+    pub mutation_gen: u64,
+    /// Highest `mutation_gen` confirmed persisted to `host.BundleStorage`.
+    pub flushed_gen: u64,
+    /// Ordered log of un-flushed mutations `(gen, op)` replayed onto fresh remote state on CAS conflict.
+    pending_ops: VecDeque<(u64, PendingOp)>,
     /// Bounded `(session_key, provider) -> account_id` affinity map.
     sticky: HashMap<(String, String), String>,
     sticky_order: VecDeque<(String, String)>,
     /// Round-robin cursor per provider.
     rr_cursor: HashMap<String, usize>,
-    /// Pending failover error dedup queues (bidirectional so conduit-first and
-    /// intercept-first orderings both avoid double-counting a single failed attempt).
-    selected_dedup: VecDeque<PendingFailureDedup>,
-    observed_dedup: VecDeque<PendingFailureDedup>,
+    /// In-memory dispatch reservation timestamps `(last_selected_ms, select_seq)` per
+    /// `(provider, account_id)`, kept separate from completion `last_used_ms` so concurrent
+    /// `least_recently_used` dispatches spread across idle accounts instead of clustering.
+    last_selected: HashMap<(String, String), (u64, u64)>,
+    select_seq: u64,
+    /// Bounded FIFO set of `attempt_id`s whose failure has already been recorded so both
+    /// `provider.select_account(last_error)` and `provider.attempt` record each attempt strictly once.
+    recorded_failure_attempts: HashSet<String>,
+    recorded_failure_order: VecDeque<String>,
 }
 
 impl PoolEngine {
+    /// Whether there are un-flushed local mutations waiting to be persisted.
+    pub fn is_dirty(&self) -> bool {
+        self.mutation_gen > self.flushed_gen
+    }
+
+    /// Number of pending un-flushed operations (useful for tests/diagnostics).
+    #[cfg(test)]
+    pub fn pending_ops_len(&self) -> usize {
+        self.pending_ops.len()
+    }
+
+    /// Apply a mutation immediately to the in-memory state and append it to the pending op log.
+    pub fn record_op(&mut self, op: PendingOp) {
+        op.apply(&mut self.state);
+        self.mutation_gen = self.mutation_gen.saturating_add(1);
+        self.pending_ops.push_back((self.mutation_gen, op));
+    }
+
+    /// Rebase all un-flushed pending operations onto a fresh remote snapshot from `BundleStorage`.
+    pub fn rebase_on_remote(&mut self, mut remote: PersistedPoolState, remote_version: u64) {
+        for (_, op) in &self.pending_ops {
+            op.apply(&mut remote);
+        }
+        self.state = remote;
+        self.state_version = remote_version;
+    }
+
+    /// Record that all mutations up through `committed_gen` were committed at `new_version`.
+    ///
+    /// Any newer mutations appended while `PutState` was in flight remain queued and keep
+    /// `is_dirty() == true` so the caller flushes them on the next iteration.
+    pub fn mark_flushed(&mut self, committed_gen: u64, new_version: u64) {
+        self.state_version = new_version;
+        if committed_gen > self.flushed_gen {
+            self.flushed_gen = committed_gen;
+        }
+        while self
+            .pending_ops
+            .front()
+            .is_some_and(|(g, _)| *g <= self.flushed_gen)
+        {
+            self.pending_ops.pop_front();
+        }
+    }
+
+    /// Atomically claim a failure `attempt_id` for recording.
+    ///
+    /// Returns `true` if this failure has not been recorded yet (and marks it recorded),
+    /// or `false` if this exact `attempt_id` was already applied.
+    fn claim_failure_attempt(&mut self, attempt_id: &str) -> bool {
+        if attempt_id.is_empty() {
+            return true;
+        }
+        if !self.recorded_failure_attempts.insert(attempt_id.to_owned()) {
+            return false;
+        }
+        self.recorded_failure_order.push_back(attempt_id.to_owned());
+        while self.recorded_failure_order.len() > MAX_RECORDED_FAILURE_ATTEMPTS {
+            if let Some(evicted) = self.recorded_failure_order.pop_front() {
+                self.recorded_failure_attempts.remove(&evicted);
+            }
+        }
+        true
+    }
     /// Whether `candidate` matches a user-supplied reference (by `account_id` or `label`).
     pub fn matches_ref(candidate: &AccountCandidate, reference: &str) -> bool {
         candidate.account_id == reference
@@ -144,37 +209,24 @@ impl PoolEngine {
         let mut changed = false;
 
         // If this is a retry attempt (`attempt > 0`), ensure the failure on the previously
-        // tried account is recorded before picking the next candidate, without double-counting
-        // if the async observe conduit already delivered the matching `provider.attempt`.
+        // tried account is recorded before picking the next candidate, deduplicated strictly
+        // by host-generated `attempt_id` so intercept-first and conduit-first orderings never
+        // double-count a single attempt and concurrent sessions never suppress each other.
         if input.attempt > 0
             && let (Some(prev_acct), Some(err)) =
                 (input.tried_accounts.last(), input.last_error.as_ref())
         {
-            if !consume_dedup(
-                &mut self.observed_dedup,
-                &input.provider,
-                prev_acct,
-                err.http_status,
-                now_ms,
-            ) {
-                self.state
-                    .account_mut(&input.provider, prev_acct)
-                    .record_failure(
-                        now_ms,
-                        err.http_status,
-                        (!err.error_class.is_empty()).then_some(err.error_class.as_str()),
-                        err.retry_after_secs,
-                        None,
-                        &policy,
-                    );
-                push_dedup(
-                    &mut self.selected_dedup,
-                    &input.provider,
-                    prev_acct,
-                    err.http_status,
+            if self.claim_failure_attempt(&err.attempt_id) {
+                self.record_op(PendingOp::RecordFailure {
+                    provider: input.provider.clone(),
+                    account_id: prev_acct.clone(),
                     now_ms,
-                );
-                self.dirty = true;
+                    http_status: err.http_status,
+                    error_class: (!err.error_class.is_empty()).then(|| err.error_class.clone()),
+                    retry_after_secs: err.retry_after_secs,
+                    latency_ms: None,
+                    policy: policy.clone(),
+                });
                 changed = true;
             }
             self.clear_sticky_if_matches(&session_key, &input.provider, prev_acct);
@@ -207,18 +259,32 @@ impl PoolEngine {
             .collect();
 
         if eligible.is_empty() {
-            // In manual mode on attempt 0, if the user's chosen account was cooling we still
-            // let the host decide or fall through; returning None hands control to Tier-2 fallback.
-            return (None, changed);
+            // Non-empty pool with zero eligible candidates (all disabled, cooling,
+            // circuit-broken, signed out, or already tried): explicitly report
+            // `pool_exhausted: true` so the host does NOT fall back to a disabled or
+            // circuit-broken active account on attempt 0 and enters Tier-2 fallback.
+            return (Some(provider_account_pool_exhausted()), changed);
         }
 
         let chosen: &AccountCandidate = match policy.mode {
             PoolMode::Manual => {
-                if let Some(pref) = &policy.preferred_account
-                    && let Some(c) = eligible.iter().find(|c| Self::matches_ref(c, pref))
-                {
-                    c
-                } else if let Some(c) = eligible.iter().find(|c| c.active) {
+                // Honor the explicit preferred or host-active target account. If that target
+                // exists in `candidates` but is currently ineligible (disabled, cooling,
+                // circuit-broken, or signed out), report `pool_exhausted` rather than
+                // silently using a disabled account or auto-failing over.
+                let manual_target = policy
+                    .preferred_account
+                    .as_deref()
+                    .and_then(|pref| Self::resolve_candidate(&input.candidates, pref))
+                    .or_else(|| input.candidates.iter().find(|c| c.active));
+                if let Some(target) = manual_target {
+                    let Some(c) = eligible
+                        .iter()
+                        .copied()
+                        .find(|c| c.account_id == target.account_id)
+                    else {
+                        return (Some(provider_account_pool_exhausted()), changed);
+                    };
                     c
                 } else {
                     eligible[0]
@@ -248,16 +314,15 @@ impl PoolEngine {
                     eligible
                         .iter()
                         .copied()
-                        .min_by_key(|c| {
-                            self.state
-                                .account(&input.provider, &c.account_id)
-                                .and_then(|h| h.last_used_ms)
-                                .unwrap_or(0)
-                        })
+                        .min_by_key(|c| self.lru_sort_key(&input.provider, &c.account_id))
                         .unwrap_or(eligible[0])
                 }
             }
         };
+
+        // Record in-memory dispatch reservation immediately (distinct from completion `last_used_ms`)
+        // so concurrent `least_recently_used` selections distribute cleanly across idle accounts.
+        self.record_dispatch(&input.provider, &chosen.account_id, now_ms);
 
         if policy.sticky_session && !session_key.is_empty() {
             self.set_sticky(
@@ -277,6 +342,7 @@ impl PoolEngine {
             Some(ProviderAccountSelectOutcome {
                 select_account: Some(chosen.account_id.clone()),
                 skip_same_account_retry,
+                pool_exhausted: false,
             }),
             changed,
         )
@@ -292,80 +358,99 @@ impl PoolEngine {
         let policy = self.effective_policy(&obs.provider);
         match obs.outcome.as_str() {
             "ok" => {
-                self.state
-                    .account_mut(&obs.provider, &obs.account_id)
-                    .record_success(
-                        now_ms,
-                        obs.http_status,
-                        obs.latency_ms,
-                        obs.input_tokens,
-                        obs.output_tokens,
-                    );
-                self.dirty = true;
+                self.record_op(PendingOp::RecordSuccess {
+                    provider: obs.provider.clone(),
+                    account_id: obs.account_id.clone(),
+                    now_ms,
+                    http_status: obs.http_status,
+                    latency_ms: obs.latency_ms,
+                    input_tokens: obs.input_tokens,
+                    output_tokens: obs.output_tokens,
+                });
                 true
             }
             "error" => {
-                if consume_dedup(
-                    &mut self.selected_dedup,
-                    &obs.provider,
-                    &obs.account_id,
-                    obs.http_status,
-                    now_ms,
-                ) {
+                if !obs.root_session.is_empty() {
+                    self.clear_sticky_if_matches(&obs.root_session, &obs.provider, &obs.account_id);
+                }
+                if !self.claim_failure_attempt(&obs.attempt_id) {
                     // Already recorded synchronously in `select_account(attempt > 0)`.
                     // Still fill in latency_ms if we didn't have it yet.
-                    let health = self.state.account_mut(&obs.provider, &obs.account_id);
-                    if health.last_latency_ms.is_none() && obs.latency_ms > 0 {
-                        health.last_latency_ms = Some(obs.latency_ms);
-                        self.dirty = true;
+                    let needs_latency = obs.latency_ms > 0
+                        && self
+                            .state
+                            .account(&obs.provider, &obs.account_id)
+                            .is_some_and(|h| h.last_latency_ms.is_none());
+                    if needs_latency {
+                        self.record_op(PendingOp::BackfillLatency {
+                            provider: obs.provider.clone(),
+                            account_id: obs.account_id.clone(),
+                            latency_ms: obs.latency_ms,
+                        });
                         return true;
                     }
                     return false;
                 }
-                self.state
-                    .account_mut(&obs.provider, &obs.account_id)
-                    .record_failure(
-                        now_ms,
-                        obs.http_status,
-                        obs.error_class.as_deref(),
-                        obs.retry_after_secs,
-                        Some(obs.latency_ms),
-                        &policy,
-                    );
-                push_dedup(
-                    &mut self.observed_dedup,
-                    &obs.provider,
-                    &obs.account_id,
-                    obs.http_status,
+                self.record_op(PendingOp::RecordFailure {
+                    provider: obs.provider.clone(),
+                    account_id: obs.account_id.clone(),
                     now_ms,
-                );
-                if !obs.root_session.is_empty() {
-                    self.clear_sticky_if_matches(&obs.root_session, &obs.provider, &obs.account_id);
-                }
-                self.dirty = true;
+                    http_status: obs.http_status,
+                    error_class: obs.error_class.clone(),
+                    retry_after_secs: obs.retry_after_secs,
+                    latency_ms: Some(obs.latency_ms),
+                    policy,
+                });
                 true
             }
             "mid_stream_error" => {
                 // Mid-stream failures are never replayed automatically, but we record them
-                // so subsequent turns can route around failing accounts.
-                self.state
-                    .account_mut(&obs.provider, &obs.account_id)
-                    .record_failure(
-                        now_ms,
-                        obs.http_status,
-                        obs.error_class.as_deref(),
-                        obs.retry_after_secs,
-                        Some(obs.latency_ms),
-                        &policy,
-                    );
+                // once per `attempt_id` so subsequent turns can route around failing accounts.
                 if !obs.root_session.is_empty() {
                     self.clear_sticky_if_matches(&obs.root_session, &obs.provider, &obs.account_id);
                 }
-                self.dirty = true;
+                if !self.claim_failure_attempt(&obs.attempt_id) {
+                    return false;
+                }
+                self.record_op(PendingOp::RecordFailure {
+                    provider: obs.provider.clone(),
+                    account_id: obs.account_id.clone(),
+                    now_ms,
+                    http_status: obs.http_status,
+                    error_class: obs.error_class.clone(),
+                    retry_after_secs: obs.retry_after_secs,
+                    latency_ms: Some(obs.latency_ms),
+                    policy,
+                });
                 true
             }
             _ => false,
         }
+    }
+
+    /// Record a host probe result via the pending op log.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_probe(
+        &mut self,
+        provider: &str,
+        account_id: &str,
+        now_ms: u64,
+        ok: bool,
+        http_status: Option<u32>,
+        latency_ms: u64,
+        error: Option<String>,
+        policy: EffectivePolicy,
+    ) {
+        self.record_op(PendingOp::RecordProbe {
+            provider: provider.to_owned(),
+            account_id: account_id.to_owned(),
+            now_ms,
+            ok,
+            http_status,
+            latency_ms,
+            error,
+            policy,
+        });
     }
 
     /// Pin a session (or update preferred account globally) after `use`.
@@ -389,14 +474,12 @@ impl PoolEngine {
             for k in keys {
                 self.sticky.insert(k, account_id.to_owned());
             }
-            let ov = self.state.overrides.entry(provider.to_owned()).or_default();
-            ov.preferred_account = Some(account_id.to_owned());
-            // Remove from disabled list if previously disabled.
-            if let Some(disabled) = &mut ov.disabled {
-                disabled.retain(|d| d != account_id && label.is_none_or(|l| d != l));
-            }
+            self.record_op(PendingOp::SetPreferred {
+                provider: provider.to_owned(),
+                account_id: account_id.to_owned(),
+                label: label.map(str::to_owned),
+            });
         }
-        self.dirty = true;
     }
 
     /// Remove all sticky entries for a session when `session.end` is observed.
@@ -407,12 +490,10 @@ impl PoolEngine {
 
     /// Update provider mode override.
     pub fn set_mode(&mut self, provider: &str, mode: PoolMode) {
-        self.state
-            .overrides
-            .entry(provider.to_owned())
-            .or_default()
-            .mode = Some(mode);
-        self.dirty = true;
+        self.record_op(PendingOp::SetMode {
+            provider: provider.to_owned(),
+            mode,
+        });
     }
 
     /// Update provider policy override fields (`mode`, `sticky_session`, `disabled`).
@@ -423,17 +504,24 @@ impl PoolEngine {
         sticky_session: Option<bool>,
         disabled: Option<Vec<String>>,
     ) {
-        let ov = self.state.overrides.entry(provider.to_owned()).or_default();
         if let Some(m) = mode {
-            ov.mode = Some(m);
+            self.record_op(PendingOp::SetMode {
+                provider: provider.to_owned(),
+                mode: m,
+            });
         }
         if let Some(s) = sticky_session {
-            ov.sticky_session = Some(s);
+            self.record_op(PendingOp::SetSticky {
+                provider: provider.to_owned(),
+                sticky_session: s,
+            });
         }
         if let Some(d) = disabled {
-            ov.disabled = Some(d);
+            self.record_op(PendingOp::SetDisabledList {
+                provider: provider.to_owned(),
+                disabled: d,
+            });
         }
-        self.dirty = true;
     }
 
     /// Enable or disable a specific account in a provider's pool.
@@ -444,37 +532,57 @@ impl PoolEngine {
         label: Option<&str>,
         enabled: bool,
     ) {
-        let base_disabled = self.effective_policy(provider).disabled;
-        let ov = self.state.overrides.entry(provider.to_owned()).or_default();
-        let list = ov.disabled.get_or_insert(base_disabled);
-        list.retain(|d| d != account_id && label.is_none_or(|l| d != l));
-        if !enabled {
-            list.push(label.unwrap_or(account_id).to_owned());
-        }
-        self.dirty = true;
+        let fallback_disabled = self
+            .config
+            .providers
+            .get(provider)
+            .map(|p| p.disabled.clone())
+            .unwrap_or_default();
+        self.record_op(PendingOp::SetAccountDisabled {
+            provider: provider.to_owned(),
+            account_id: account_id.to_owned(),
+            label: label.map(str::to_owned),
+            disabled: !enabled,
+            fallback_disabled,
+        });
     }
 
     /// Reset cooldown for one account or all accounts of a provider.
     pub fn reset_cooldown(&mut self, provider: &str, account_id: Option<&str>) -> usize {
-        let mut count = 0;
-        if let Some(map) = self.state.accounts.get_mut(provider) {
-            match account_id {
-                Some(id) => {
-                    if let Some(h) = map.get_mut(id) {
-                        h.reset_cooldown();
-                        count = 1;
-                    }
-                }
-                None => {
-                    for h in map.values_mut() {
-                        h.reset_cooldown();
-                        count += 1;
-                    }
-                }
-            }
-        }
-        self.dirty = true;
+        let count = self
+            .state
+            .accounts
+            .get(provider)
+            .map_or(0, |map| match account_id {
+                Some(id) => usize::from(map.contains_key(id)),
+                None => map.len(),
+            });
+        self.record_op(PendingOp::ResetCooldown {
+            provider: provider.to_owned(),
+            account_id: account_id.map(str::to_owned),
+        });
         count
+    }
+
+    fn lru_sort_key(&self, provider: &str, account_id: &str) -> (u64, u64) {
+        let last_used = self
+            .state
+            .account(provider, account_id)
+            .and_then(|h| h.last_used_ms)
+            .unwrap_or(0);
+        let (last_selected_ms, last_selected_seq) = self
+            .last_selected
+            .get(&(provider.to_owned(), account_id.to_owned()))
+            .copied()
+            .unwrap_or((0, 0));
+        (last_used.max(last_selected_ms), last_selected_seq)
+    }
+
+    fn record_dispatch(&mut self, provider: &str, account_id: &str, now_ms: u64) {
+        self.select_seq = self.select_seq.saturating_add(1);
+        let seq = self.select_seq;
+        self.last_selected
+            .insert((provider.to_owned(), account_id.to_owned()), (now_ms, seq));
     }
 
     fn sticky_candidate<'a>(
@@ -512,55 +620,6 @@ impl PoolEngine {
         let key = (session_key.to_owned(), provider.to_owned());
         if self.sticky.get(&key).is_some_and(|v| v == account_id) {
             self.sticky.remove(&key);
-        }
-    }
-}
-
-fn push_dedup(
-    queue: &mut VecDeque<PendingFailureDedup>,
-    provider: &str,
-    account_id: &str,
-    http_status: Option<u32>,
-    now_ms: u64,
-) {
-    prune_dedup(queue, now_ms);
-    queue.push_back(PendingFailureDedup {
-        provider: provider.to_owned(),
-        account_id: account_id.to_owned(),
-        http_status,
-        recorded_at_ms: now_ms,
-    });
-    while queue.len() > 256 {
-        queue.pop_front();
-    }
-}
-
-fn consume_dedup(
-    queue: &mut VecDeque<PendingFailureDedup>,
-    provider: &str,
-    account_id: &str,
-    http_status: Option<u32>,
-    now_ms: u64,
-) -> bool {
-    prune_dedup(queue, now_ms);
-    if let Some(idx) = queue.iter().position(|d| {
-        d.provider == provider
-            && d.account_id == account_id
-            && (d.http_status == http_status || d.http_status.is_none() || http_status.is_none())
-    }) {
-        queue.remove(idx);
-        true
-    } else {
-        false
-    }
-}
-
-fn prune_dedup(queue: &mut VecDeque<PendingFailureDedup>, now_ms: u64) {
-    while let Some(front) = queue.front() {
-        if now_ms.saturating_sub(front.recorded_at_ms) > FAILOVER_DEDUP_WINDOW_MS {
-            queue.pop_front();
-        } else {
-            break;
         }
     }
 }
@@ -628,6 +687,7 @@ mod tests {
             http_status: Some(429),
             retry_after_secs: Some(60),
             message: "rate limited".into(),
+            attempt_id: "att-1".into(),
         };
         let (out1, changed) = engine.select_account(
             Some("sess_1"),
@@ -645,6 +705,7 @@ mod tests {
         let out1 = out1.unwrap();
         assert_eq!(out1.select_account.as_deref(), Some("2"));
         assert!(!out1.skip_same_account_retry);
+        assert!(!out1.pool_exhausted);
 
         // Primary is in cooldown for 60s
         let h1 = engine.state.account("mock", "1").unwrap();
@@ -652,7 +713,7 @@ mod tests {
         assert_eq!(h1.consecutive_429, 1);
         assert_eq!(h1.total_errors, 1);
 
-        // Delayed async provider.attempt for the same 429 does NOT double-increment counters
+        // Delayed async provider.attempt for the same `attempt_id` does NOT double-increment counters
         engine.observe_attempt(
             &ProviderAttemptObservation {
                 root_session: "sess_1".into(),
@@ -667,6 +728,7 @@ mod tests {
                 input_tokens: None,
                 output_tokens: None,
                 error_class: Some("rate_limited".into()),
+                attempt_id: "att-1".into(),
             },
             1_600,
         );
@@ -690,6 +752,7 @@ mod tests {
                 input_tokens: Some(12),
                 output_tokens: Some(7),
                 error_class: None,
+                attempt_id: "att-2".into(),
             },
             2_000,
         );
@@ -930,6 +993,7 @@ mod tests {
                 input_tokens: None,
                 output_tokens: None,
                 error_class: Some("rate_limited".into()),
+                attempt_id: "att-conduit-first".into(),
             },
             1_400,
         );
@@ -939,17 +1003,246 @@ mod tests {
             http_status: Some(429),
             retry_after_secs: Some(60),
             message: "rate limited".into(),
+            attempt_id: "att-conduit-first".into(),
         };
-        let (out1, _) = engine.select_account(
+        let (out1, changed) = engine.select_account(
             Some("sess_1"),
             &select_input("sess_1", "mock", candidates, 1, vec!["1"], Some(err_429)),
             1_500,
         );
+        assert!(!changed);
         assert_eq!(out1.unwrap().select_account.as_deref(), Some("2"));
 
         let h1 = engine.state.account("mock", "1").unwrap();
         assert_eq!(h1.consecutive_429, 1);
         assert_eq!(h1.total_errors, 1);
         assert_eq!(h1.total_requests, 1);
+    }
+
+    #[test]
+    fn concurrent_sessions_with_distinct_attempt_ids_both_record_429() {
+        let mut engine = PoolEngine::default();
+        let candidates = vec![
+            cand("1", Some("primary"), true),
+            cand("2", Some("backup"), false),
+        ];
+
+        // Session A fails with 429 on account `1` (`att-sess-a`)
+        let err_a = ProviderAttemptError {
+            error_class: "rate_limited".into(),
+            http_status: Some(429),
+            retry_after_secs: None,
+            message: "rate limited".into(),
+            attempt_id: "att-sess-a".into(),
+        };
+        let (out_a, changed_a) = engine.select_account(
+            Some("sess_a"),
+            &select_input(
+                "sess_a",
+                "mock",
+                candidates.clone(),
+                1,
+                vec!["1"],
+                Some(err_a),
+            ),
+            1_000,
+        );
+        assert!(changed_a);
+        assert_eq!(out_a.unwrap().select_account.as_deref(), Some("2"));
+
+        // Session B independently fails with 429 on account `1` (`att-sess-b`) 10ms later
+        let err_b = ProviderAttemptError {
+            error_class: "rate_limited".into(),
+            http_status: Some(429),
+            retry_after_secs: None,
+            message: "rate limited".into(),
+            attempt_id: "att-sess-b".into(),
+        };
+        let (out_b, changed_b) = engine.select_account(
+            Some("sess_b"),
+            &select_input("sess_b", "mock", candidates, 1, vec!["1"], Some(err_b)),
+            1_010,
+        );
+        assert!(changed_b);
+        assert_eq!(out_b.unwrap().select_account.as_deref(), Some("2"));
+
+        // Both distinct attempts were recorded (not suppressed by any time-window heuristic)
+        let h1 = engine.state.account("mock", "1").unwrap();
+        assert_eq!(h1.consecutive_429, 2);
+        assert_eq!(h1.total_errors, 2);
+        assert_eq!(h1.total_requests, 2);
+
+        // Delayed conduit observations for BOTH attempt IDs do NOT double-count either one
+        for (sess, att_id) in [("sess_a", "att-sess-a"), ("sess_b", "att-sess-b")] {
+            engine.observe_attempt(
+                &ProviderAttemptObservation {
+                    root_session: sess.into(),
+                    agent: Some("main".into()),
+                    provider: "mock".into(),
+                    model: "mock/test".into(),
+                    account_id: "1".into(),
+                    outcome: "error".into(),
+                    http_status: Some(429),
+                    retry_after_secs: None,
+                    latency_ms: 15,
+                    input_tokens: None,
+                    output_tokens: None,
+                    error_class: Some("rate_limited".into()),
+                    attempt_id: att_id.into(),
+                },
+                1_050,
+            );
+        }
+        let h1 = engine.state.account("mock", "1").unwrap();
+        assert_eq!(h1.consecutive_429, 2);
+        assert_eq!(h1.total_errors, 2);
+        assert_eq!(h1.total_requests, 2);
+    }
+
+    #[test]
+    fn exhausted_pool_returns_explicit_pool_exhausted_instead_of_abstaining() {
+        let mut engine = PoolEngine::default();
+        let candidates = vec![
+            cand("1", Some("primary"), true),
+            cand("2", Some("backup"), false),
+        ];
+
+        // Empty candidates -> abstention (None)
+        let (empty_out, _) = engine.select_account(
+            Some("s0"),
+            &select_input("s0", "anthropic", vec![], 0, vec![], None),
+            1_000,
+        );
+        assert!(empty_out.is_none());
+
+        // Disable all accounts -> pool_exhausted: true on attempt 0
+        engine.set_account_enabled("anthropic", "1", Some("primary"), false);
+        engine.set_account_enabled("anthropic", "2", Some("backup"), false);
+        let (disabled_out, _) = engine.select_account(
+            Some("s1"),
+            &select_input("s1", "anthropic", candidates.clone(), 0, vec![], None),
+            1_000,
+        );
+        let disabled_out = disabled_out.expect("expected explicit pool_exhausted outcome");
+        assert!(disabled_out.pool_exhausted);
+        assert!(disabled_out.select_account.is_none());
+        assert!(!disabled_out.skip_same_account_retry);
+
+        // Re-enable both, then cool/circuit-break both -> pool_exhausted: true on attempt 0
+        engine.set_account_enabled("anthropic", "1", Some("primary"), true);
+        engine.set_account_enabled("anthropic", "2", Some("backup"), true);
+        engine.observe_attempt(
+            &ProviderAttemptObservation {
+                root_session: "s1".into(),
+                agent: Some("main".into()),
+                provider: "anthropic".into(),
+                model: "anthropic/claude".into(),
+                account_id: "1".into(),
+                outcome: "error".into(),
+                http_status: Some(401),
+                retry_after_secs: None,
+                latency_ms: 10,
+                input_tokens: None,
+                output_tokens: None,
+                error_class: Some("auth".into()),
+                attempt_id: "att-auth-1".into(),
+            },
+            1_000,
+        );
+        engine.observe_attempt(
+            &ProviderAttemptObservation {
+                root_session: "s1".into(),
+                agent: Some("main".into()),
+                provider: "anthropic".into(),
+                model: "anthropic/claude".into(),
+                account_id: "2".into(),
+                outcome: "error".into(),
+                http_status: Some(429),
+                retry_after_secs: Some(60),
+                latency_ms: 10,
+                input_tokens: None,
+                output_tokens: None,
+                error_class: Some("rate_limited".into()),
+                attempt_id: "att-429-2".into(),
+            },
+            1_000,
+        );
+        let (cooling_out, _) = engine.select_account(
+            Some("s2"),
+            &select_input("s2", "anthropic", candidates.clone(), 0, vec![], None),
+            2_000,
+        );
+        let cooling_out = cooling_out.expect("expected explicit pool_exhausted outcome");
+        assert!(cooling_out.pool_exhausted);
+        assert!(cooling_out.select_account.is_none());
+
+        // Manual mode when active account is disabled -> pool_exhausted: true (never silently reuse)
+        engine.reset_cooldown("anthropic", None);
+        engine.set_mode("anthropic", PoolMode::Manual);
+        engine.set_account_enabled("anthropic", "1", Some("primary"), false);
+        let (manual_out, _) = engine.select_account(
+            Some("s3"),
+            &select_input("s3", "anthropic", candidates, 0, vec![], None),
+            3_000,
+        );
+        let manual_out = manual_out.expect("manual mode with disabled active must exhaust");
+        assert!(manual_out.pool_exhausted);
+        assert!(manual_out.select_account.is_none());
+    }
+
+    #[test]
+    fn concurrent_lru_selections_distribute_across_idle_accounts() {
+        let mut engine = PoolEngine {
+            config: SwitchConfig::parse(json!({
+                "providers": {
+                    "anthropic": { "mode": "lru", "sticky_session": true }
+                }
+            }))
+            .unwrap(),
+            ..Default::default()
+        };
+        let cands = vec![
+            cand("1", Some("a"), true),
+            cand("2", Some("b"), false),
+            cand("3", Some("c"), false),
+        ];
+
+        // 3 simultaneous new sessions at the exact same millisecond before any attempt completes
+        let p1 = engine
+            .select_account(
+                Some("s1"),
+                &select_input("s1", "anthropic", cands.clone(), 0, vec![], None),
+                5_000,
+            )
+            .0
+            .unwrap()
+            .select_account
+            .unwrap();
+        let p2 = engine
+            .select_account(
+                Some("s2"),
+                &select_input("s2", "anthropic", cands.clone(), 0, vec![], None),
+                5_000,
+            )
+            .0
+            .unwrap()
+            .select_account
+            .unwrap();
+        let p3 = engine
+            .select_account(
+                Some("s3"),
+                &select_input("s3", "anthropic", cands, 0, vec![], None),
+                5_000,
+            )
+            .0
+            .unwrap()
+            .select_account
+            .unwrap();
+
+        assert_eq!(vec![p1, p2, p3], vec!["1", "2", "3"]);
+        // Persisted completion timestamps remain untouched until attempt observations arrive
+        assert!(engine.state.account("anthropic", "1").is_none());
+        assert!(engine.state.account("anthropic", "2").is_none());
+        assert!(engine.state.account("anthropic", "3").is_none());
     }
 }

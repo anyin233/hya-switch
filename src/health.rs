@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{EffectivePolicy, ProviderOverride};
+use crate::config::{EffectivePolicy, PoolMode, ProviderOverride};
 
 pub const STATE_SCHEMA_VERSION: u32 = 1;
 pub const STORAGE_SCOPE: &str = "global";
@@ -100,6 +100,10 @@ impl AccountHealth {
     }
 
     /// Record a successful provider attempt.
+    ///
+    /// Counters (`total_requests`, `tokens_in`, `tokens_out`) are always incremented additively
+    /// so CAS replay never drops concurrent increments; status/cooldown/timestamp fields only
+    /// advance when `now_ms` is at least as recent as `last_used_ms`.
     pub fn record_success(
         &mut self,
         now_ms: u64,
@@ -108,14 +112,6 @@ impl AccountHealth {
         input_tokens: Option<u64>,
         output_tokens: Option<u64>,
     ) {
-        self.status = AccountStatus::Healthy;
-        self.cooldown_until_ms = None;
-        self.consecutive_429 = 0;
-        self.consecutive_5xx = 0;
-        self.last_http_status = http_status.or(Some(200));
-        self.last_error_class = None;
-        self.last_used_ms = Some(now_ms);
-        self.last_latency_ms = Some(latency_ms);
         self.total_requests = self.total_requests.saturating_add(1);
         if let Some(t) = input_tokens {
             self.tokens_in = self.tokens_in.saturating_add(t);
@@ -123,9 +119,22 @@ impl AccountHealth {
         if let Some(t) = output_tokens {
             self.tokens_out = self.tokens_out.saturating_add(t);
         }
+        if self.last_used_ms.is_none_or(|prev| now_ms >= prev) {
+            self.status = AccountStatus::Healthy;
+            self.cooldown_until_ms = None;
+            self.consecutive_429 = 0;
+            self.consecutive_5xx = 0;
+            self.last_http_status = http_status.or(Some(200));
+            self.last_error_class = None;
+            self.last_used_ms = Some(now_ms);
+            self.last_latency_ms = Some(latency_ms);
+        }
     }
 
     /// Record a failed provider attempt and update cooldown/circuit-breaker state.
+    ///
+    /// Request and error counters are always incremented additively; status/cooldown fields
+    /// advance when `now_ms` is at least as recent as `last_used_ms`.
     pub fn record_failure(
         &mut self,
         now_ms: u64,
@@ -135,14 +144,19 @@ impl AccountHealth {
         latency_ms: Option<u64>,
         policy: &EffectivePolicy,
     ) {
+        self.total_requests = self.total_requests.saturating_add(1);
+        self.total_errors = self.total_errors.saturating_add(1);
+
+        if self.last_used_ms.is_some_and(|prev| now_ms < prev) {
+            return;
+        }
+
         self.last_http_status = http_status;
         self.last_error_class = error_class.map(str::to_owned);
         self.last_used_ms = Some(now_ms);
         if let Some(ms) = latency_ms {
             self.last_latency_ms = Some(ms);
         }
-        self.total_requests = self.total_requests.saturating_add(1);
-        self.total_errors = self.total_errors.saturating_add(1);
 
         let kind = classify_failure(http_status, error_class);
         match kind {
@@ -200,6 +214,13 @@ impl AccountHealth {
         error: Option<String>,
         policy: &EffectivePolicy,
     ) {
+        if self
+            .last_probe
+            .as_ref()
+            .is_some_and(|p| now_ms < p.checked_at_ms)
+        {
+            return;
+        }
         self.last_probe = Some(ProbeRecord {
             ok,
             http_status,
@@ -226,31 +247,6 @@ impl AccountHealth {
             self.cooldown_until_ms = Some(now_ms.saturating_add(secs.saturating_mul(1000)));
             self.last_http_status = Some(429);
             self.last_error_class = Some("rate_limited".into());
-        }
-    }
-
-    /// Merge two health records (used on CAS retry so concurrent updates are preserved).
-    pub fn merge_from(&mut self, other: &Self) {
-        self.total_requests = self.total_requests.max(other.total_requests);
-        self.total_errors = self.total_errors.max(other.total_errors);
-        self.tokens_in = self.tokens_in.max(other.tokens_in);
-        self.tokens_out = self.tokens_out.max(other.tokens_out);
-        if other.last_used_ms > self.last_used_ms {
-            self.last_used_ms = other.last_used_ms;
-            self.last_http_status = other.last_http_status;
-            self.last_error_class = other.last_error_class.clone();
-            self.last_latency_ms = other.last_latency_ms;
-            self.status = other.status;
-            self.cooldown_until_ms = other.cooldown_until_ms;
-            self.consecutive_429 = other.consecutive_429;
-            self.consecutive_5xx = other.consecutive_5xx;
-        }
-        if other.last_probe.as_ref().is_some_and(|op| {
-            self.last_probe
-                .as_ref()
-                .is_none_or(|sp| op.checked_at_ms > sp.checked_at_ms)
-        }) {
-            self.last_probe = other.last_probe.clone();
         }
     }
 }
@@ -352,22 +348,217 @@ impl PersistedPoolState {
             .get(provider)
             .and_then(|map| map.get(account_id))
     }
+}
 
-    /// Merge remote state into `self` during CAS retry.
-    pub fn merge_remote(&mut self, remote: &Self) {
-        for (provider, accts) in &remote.accounts {
-            let local_provider = self.accounts.entry(provider.clone()).or_default();
-            for (acct_id, remote_health) in accts {
-                local_provider
-                    .entry(acct_id.clone())
-                    .and_modify(|h| h.merge_from(remote_health))
-                    .or_insert_with(|| remote_health.clone());
+/// Atomic state mutation logged in memory and replayed onto fresh remote state on CAS conflict.
+///
+/// Using operation replay instead of whole-snapshot max-merging guarantees that concurrent
+/// counter increments are additive and independent provider policy edits (e.g. `mode` vs
+/// `sticky_session` vs `disabled`) never overwrite one another.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PendingOp {
+    RecordSuccess {
+        provider: String,
+        account_id: String,
+        now_ms: u64,
+        http_status: Option<u32>,
+        latency_ms: u64,
+        input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+    },
+    RecordFailure {
+        provider: String,
+        account_id: String,
+        now_ms: u64,
+        http_status: Option<u32>,
+        error_class: Option<String>,
+        retry_after_secs: Option<u64>,
+        latency_ms: Option<u64>,
+        policy: EffectivePolicy,
+    },
+    BackfillLatency {
+        provider: String,
+        account_id: String,
+        latency_ms: u64,
+    },
+    RecordProbe {
+        provider: String,
+        account_id: String,
+        now_ms: u64,
+        ok: bool,
+        http_status: Option<u32>,
+        latency_ms: u64,
+        error: Option<String>,
+        policy: EffectivePolicy,
+    },
+    ResetCooldown {
+        provider: String,
+        account_id: Option<String>,
+    },
+    SetMode {
+        provider: String,
+        mode: PoolMode,
+    },
+    SetSticky {
+        provider: String,
+        sticky_session: bool,
+    },
+    SetDisabledList {
+        provider: String,
+        disabled: Vec<String>,
+    },
+    SetAccountDisabled {
+        provider: String,
+        account_id: String,
+        label: Option<String>,
+        disabled: bool,
+        fallback_disabled: Vec<String>,
+    },
+    SetPreferred {
+        provider: String,
+        account_id: String,
+        label: Option<String>,
+    },
+}
+
+impl PendingOp {
+    /// Apply this mutation to `state`.
+    pub fn apply(&self, state: &mut PersistedPoolState) {
+        match self {
+            Self::RecordSuccess {
+                provider,
+                account_id,
+                now_ms,
+                http_status,
+                latency_ms,
+                input_tokens,
+                output_tokens,
+            } => {
+                state.account_mut(provider, account_id).record_success(
+                    *now_ms,
+                    *http_status,
+                    *latency_ms,
+                    *input_tokens,
+                    *output_tokens,
+                );
             }
-        }
-        for (provider, remote_ov) in &remote.overrides {
-            self.overrides
-                .entry(provider.clone())
-                .or_insert_with(|| remote_ov.clone());
+            Self::RecordFailure {
+                provider,
+                account_id,
+                now_ms,
+                http_status,
+                error_class,
+                retry_after_secs,
+                latency_ms,
+                policy,
+            } => {
+                state.account_mut(provider, account_id).record_failure(
+                    *now_ms,
+                    *http_status,
+                    error_class.as_deref(),
+                    *retry_after_secs,
+                    *latency_ms,
+                    policy,
+                );
+            }
+            Self::BackfillLatency {
+                provider,
+                account_id,
+                latency_ms,
+            } => {
+                if *latency_ms > 0
+                    && let Some(h) = state
+                        .accounts
+                        .get_mut(provider)
+                        .and_then(|m| m.get_mut(account_id))
+                    && h.last_latency_ms.is_none()
+                {
+                    h.last_latency_ms = Some(*latency_ms);
+                }
+            }
+            Self::RecordProbe {
+                provider,
+                account_id,
+                now_ms,
+                ok,
+                http_status,
+                latency_ms,
+                error,
+                policy,
+            } => {
+                state.account_mut(provider, account_id).record_probe(
+                    *now_ms,
+                    *ok,
+                    *http_status,
+                    *latency_ms,
+                    error.clone(),
+                    policy,
+                );
+            }
+            Self::ResetCooldown {
+                provider,
+                account_id,
+            } => {
+                if let Some(map) = state.accounts.get_mut(provider) {
+                    match account_id.as_deref() {
+                        Some(id) => {
+                            if let Some(h) = map.get_mut(id) {
+                                h.reset_cooldown();
+                            }
+                        }
+                        None => {
+                            for h in map.values_mut() {
+                                h.reset_cooldown();
+                            }
+                        }
+                    }
+                }
+            }
+            Self::SetMode { provider, mode } => {
+                state.overrides.entry(provider.clone()).or_default().mode = Some(*mode);
+            }
+            Self::SetSticky {
+                provider,
+                sticky_session,
+            } => {
+                state
+                    .overrides
+                    .entry(provider.clone())
+                    .or_default()
+                    .sticky_session = Some(*sticky_session);
+            }
+            Self::SetDisabledList { provider, disabled } => {
+                state
+                    .overrides
+                    .entry(provider.clone())
+                    .or_default()
+                    .disabled = Some(disabled.clone());
+            }
+            Self::SetAccountDisabled {
+                provider,
+                account_id,
+                label,
+                disabled,
+                fallback_disabled,
+            } => {
+                let ov = state.overrides.entry(provider.clone()).or_default();
+                let list = ov.disabled.get_or_insert_with(|| fallback_disabled.clone());
+                list.retain(|d| d != account_id && label.as_deref().is_none_or(|l| d != l));
+                if *disabled {
+                    list.push(label.as_deref().unwrap_or(account_id).to_owned());
+                }
+            }
+            Self::SetPreferred {
+                provider,
+                account_id,
+                label,
+            } => {
+                let ov = state.overrides.entry(provider.clone()).or_default();
+                ov.preferred_account = Some(account_id.clone());
+                if let Some(disabled) = &mut ov.disabled {
+                    disabled.retain(|d| d != account_id && label.as_deref().is_none_or(|l| d != l));
+                }
+            }
         }
     }
 }

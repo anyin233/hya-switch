@@ -13,16 +13,17 @@ Multi-account provider pool, automatic same-model `429`/`401`/`5xx` failover, co
 
 ## Installation
 
-Add the `anyin233` Registry v2 index and install `anyin233/switch`:
+Once a tagged release (`v0.1.0+`) is published (which generates the digest-backed `registry/v2/bundles/anyin233/switch.json` manifest alongside `registry/v2/index.json`), add the `anyin233` Registry v2 index and install `anyin233/switch`:
 
 ```sh
 hya bundle registry add anyin233 https://raw.githubusercontent.com/anyin233/hya-switch/main/registry
 hya bundle install --registry anyin233 anyin233/switch -y
 ```
 
-Or install a locally packed `.hyabundle` archive:
+Or build and install a locally packed `.hyabundle` archive directly:
 
 ```sh
+./scripts/package.sh
 hya bundle install ./dist/anyin233-switch-0.1.0-x86_64-unknown-linux-gnu.hyabundle -y
 ```
 
@@ -121,7 +122,7 @@ Mounted at `/v2/bundles/anyin233%2Fswitch/api/...` (`scope: global`, JSON):
 
 ## Interactive TUI (`@hya/tui-sdk` v2)
 
-Runs inside Hya's QuickJS WASM sandbox with minimal permissions (`tui.status_item`, `tui.panel`, `tui.action`, `tui.keys`, `tui.bundle_api`):
+Runs inside Hya's QuickJS WASM sandbox with minimal permissions (`tui.status_item`, `tui.panel`, `tui.action`, `tui.keys`, `tui.bundle_api`, `tui.session.read`):
 
 - **Status Bar Badge**: Shows the active account label and cooling/error alert counts (e.g. `primary (1 cooling)`).
 - **Slash Command**:

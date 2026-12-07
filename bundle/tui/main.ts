@@ -122,13 +122,18 @@ export default defineTuiExtension({
     function pickProvider(
       snap: StatusSnapshot | null,
       model: string | undefined,
+      preferSession = false,
     ): ProviderSnapshot | null {
       if (!snap || snap.providers.length === 0) return null;
+      const fromModel = providerFromModel(model);
+      if (preferSession && fromModel) {
+        const found = snap.providers.find((p) => p.provider === fromModel);
+        if (found) return found;
+      }
       if (selectedProvider) {
         const found = snap.providers.find((p) => p.provider === selectedProvider);
         if (found) return found;
       }
-      const fromModel = providerFromModel(model);
       if (fromModel) {
         const found = snap.providers.find((p) => p.provider === fromModel);
         if (found) return found;
@@ -154,7 +159,7 @@ export default defineTuiExtension({
       priority: 6,
       render: async ({ context, now }) => {
         const snap = await refreshStatus(false, now || Date.now());
-        const prov = pickProvider(snap, context.session?.model);
+        const prov = pickProvider(snap, context.session?.model, true);
         if (!prov || prov.accounts.length === 0) return null;
         return formatAccountBadge(prov);
       },

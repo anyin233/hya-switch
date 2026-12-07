@@ -29,6 +29,7 @@ tui:
     - tui.action
     - tui.keys
     - tui.bundle_api
+    - tui.session.read
 cli:
   - name: switch
     about: Multi-account provider pool and failover management (anyin233/switch).

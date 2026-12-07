@@ -28,8 +28,30 @@ jobs:
       - name: Test
         run: ./scripts/fetch-sdk.sh && cargo test --locked && bun test
       - name: Package
-        run: echo "ARCHIVE=$(./scripts/package.sh | tail -n 1)" >> "$GITHUB_ENV"
+        run: |
+          ARCHIVE="$(./scripts/package.sh | tail -n 1)"
+          VERSION="${GITHUB_REF_NAME#v}"
+          (cd "$(dirname "$ARCHIVE")" && sha256sum "$(basename "$ARCHIVE")" > SHA256SUMS)
+          echo "ARCHIVE=$ARCHIVE" >> "$GITHUB_ENV"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "CHECKSUMS=$(dirname "$ARCHIVE")/SHA256SUMS" >> "$GITHUB_ENV"
       - name: Publish release
         run: |
-          gh release create "$GITHUB_REF_NAME" "$ARCHIVE" --title "$GITHUB_REF_NAME" \
+          gh release create "$GITHUB_REF_NAME" "$ARCHIVE" "$CHECKSUMS" --title "$GITHUB_REF_NAME" \
             --notes "Install: see README. sha256 $(sha256sum "$ARCHIVE" | cut -d' ' -f1)"
+      - name: Update Registry v2 manifest on main
+        run: |
+          git fetch origin main
+          git checkout -B main origin/main
+          python3 scripts/registry.py "$VERSION" --archive "$ARCHIVE"
+          python3 -c '
+          import json, pathlib
+          idx = json.loads(pathlib.Path("registry/v2/index.json").read_text())
+          b = json.loads(pathlib.Path("registry/v2/bundles/anyin233/switch.json").read_text())
+          assert any(x["id"] == "anyin233/switch" and x["latest_version"] == "'"$VERSION"'" for x in idx["bundles"])
+          assert any(v["version"] == "'"$VERSION"'" and len(v["artifacts"][0]["sha256"]) == 64 for v in b["versions"])
+          '
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add registry/
+          git diff --cached --quiet || (git commit -m "chore(registry): publish anyin233/switch v$VERSION" && git push origin main)

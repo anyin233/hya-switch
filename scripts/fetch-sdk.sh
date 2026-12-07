@@ -12,5 +12,5 @@ gh release download "v${HYA_VERSION}" -R chrono-foundry/hya -D "$tmp" -p "$name"
 (cd "$tmp" && sha256sum -c --ignore-missing ABI-SDK-SHA256SUMS)
 rm -rf "${root:?}/.sdk"
 mkdir -p "$root/.sdk"
-tar -xzf "$tmp/$name" -C "$root/.sdk"
+tar -xzmf "$tmp/$name" -C "$root/.sdk"
 echo "SDK ${SDK_VERSION} (${TARGET}) from hya v${HYA_VERSION} in .sdk/"
