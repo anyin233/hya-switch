@@ -1,0 +1,7 @@
+{
+  "protocol_version": 2,
+  "name": "anyin233",
+  "display_name": "anyin233 hya bundles",
+  "index_url": "v2/index.json",
+  "bundle_url_template": "v2/bundles/{publisher}/{name}.json"
+}

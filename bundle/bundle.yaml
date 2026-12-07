@@ -1,0 +1,137 @@
+kind: Bundle
+schema_version: 2
+identity:
+  id: anyin233/switch
+  version: "0.1.0"
+  publisher: anyin233
+namespace: switch
+runtime:
+  kind: native
+  abi_version: 3
+  library: native/libhya_switch.so
+  required_interfaces:
+    - { interface_id: 2, min_revision: 1 }
+    - { interface_id: 6, min_revision: 1 }
+    - { interface_id: 14, min_revision: 1 }
+  capabilities: [services, hooks, apis]
+assets:
+  - id: config-example
+    path: config.example.toml
+  - id: tui-entry
+    path: tui/main.ts
+tui:
+  api_version: 2
+  entry: tui/main.ts
+  sdk: "2.1.0"
+  permissions:
+    - tui.status_item
+    - tui.panel
+    - tui.action
+    - tui.keys
+    - tui.bundle_api
+cli:
+  - name: switch
+    about: Multi-account provider pool and failover management (anyin233/switch).
+    subcommands:
+      - name: status
+        about: Show provider account pools, modes, cooldowns and telemetry.
+        api: cli_status
+        database: true
+        args:
+          - id: provider
+            help: Optional provider ID to filter status output.
+          - id: json
+            long: json
+            value: flag
+            help: Output machine-readable JSON.
+      - name: use
+        about: Switch the active account for a provider (by label or numeric ID).
+        api: cli_use
+        database: true
+        args:
+          - id: provider
+            required: true
+            help: Provider ID (e.g. anthropic, openai).
+          - id: account
+            required: true
+            help: Account label or numeric ID.
+          - id: json
+            long: json
+            value: flag
+            help: Output machine-readable JSON.
+      - name: mode
+        about: Change the scheduling policy for a provider pool.
+        api: cli_mode
+        database: true
+        args:
+          - id: provider
+            required: true
+            help: Provider ID.
+          - id: mode
+            required: true
+            help: Scheduling mode (manual, failover, round-robin, lru).
+          - id: json
+            long: json
+            value: flag
+            help: Output machine-readable JSON.
+      - name: enable
+        about: Re-enable a disabled account in the scheduling pool.
+        api: cli_enable
+        database: true
+        args:
+          - id: provider
+            required: true
+            help: Provider ID.
+          - id: account
+            required: true
+            help: Account label or numeric ID.
+          - id: json
+            long: json
+            value: flag
+            help: Output machine-readable JSON.
+      - name: disable
+        about: Temporarily disable an account in the pool without deleting credentials.
+        api: cli_disable
+        database: true
+        args:
+          - id: provider
+            required: true
+            help: Provider ID.
+          - id: account
+            required: true
+            help: Account label or numeric ID.
+          - id: json
+            long: json
+            value: flag
+            help: Output machine-readable JSON.
+      - name: cooldown
+        about: Manage account cooldown and circuit-breaker state.
+        subcommands:
+          - name: reset
+            about: Clear cooldown or auth_error circuit breaker for one account or a whole provider.
+            api: cli_cooldown_reset
+            database: true
+            args:
+              - id: provider
+                required: true
+                help: Provider ID.
+              - id: account
+                help: Optional account label or numeric ID (omit to reset all accounts for the provider).
+              - id: json
+                long: json
+                value: flag
+                help: Output machine-readable JSON.
+      - name: probe
+        about: Run a host-side health probe against one account or all accounts for a provider.
+        api: cli_probe
+        database: true
+        args:
+          - id: provider
+            required: true
+            help: Provider ID.
+          - id: account
+            help: Optional account label or numeric ID (omit to probe all accounts for the provider).
+          - id: json
+            long: json
+            value: flag
+            help: Output machine-readable JSON.

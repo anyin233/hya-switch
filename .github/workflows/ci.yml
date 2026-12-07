@@ -1,0 +1,27 @@
+name: ci
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HYA_VERSION: "0.60.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - name: Install Rust
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Fetch hya ABI v3 SDK
+        run: ./scripts/fetch-sdk.sh
+      - name: Rust fmt, clippy & unit tests
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test --locked
+      - name: TUI extension unit tests
+        run: bun test

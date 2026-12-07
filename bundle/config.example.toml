@@ -1,0 +1,40 @@
+# ~/.config/hya/bundles/anyin233/switch.toml
+#
+# Live configuration for anyin233/switch (read via CatalogReader.BundleConfig;
+# edits take effect without restarting hya).
+#
+# Never put API keys or tokens in this file. Register credentials safely with
+# `hya auth login <provider> --new --label <name> [--base-url <url>]`
+# or declarative `[providers.<id>.accounts.<name>]` entries in `models.toml`.
+
+[defaults]
+# Default scheduling mode when a provider has no explicit override:
+# "manual" | "failover" | "round_robin" | "least_recently_used"
+mode = "failover"
+# Base cooldown (seconds) for HTTP 429 when upstream omits Retry-After.
+rate_limit_base_secs = 60
+# Upper bound (seconds) for exponential 429 backoff (default: 15 minutes).
+rate_limit_max_secs = 900
+# Honor upstream Retry-After header when present.
+respect_retry_after = true
+# Long cooldown / circuit-breaker duration (seconds) after 401/403 auth failure.
+auth_error_cooldown_secs = 3600
+# Consecutive 5xx / transport errors before entering short cooldown.
+server_error_threshold = 3
+server_error_cooldown_secs = 30
+# Keep a session pinned to its chosen healthy account to preserve prompt cache hits.
+sticky_session = true
+# Maximum distinct accounts tried for a single request before falling back to Tier-2 model fallback.
+max_account_attempts = 4
+
+# Example per-provider overrides:
+#
+# [providers.anthropic]
+# mode = "failover"
+# sticky_session = true
+# order = ["personal-pro", "team-key", "relay-jp", "ci-backup"]
+# disabled = []
+#
+# [providers.openai]
+# mode = "round_robin"
+# sticky_session = true
