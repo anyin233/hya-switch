@@ -1,7 +1,7 @@
 //! Multi-account scheduling engine (`manual` | `failover` | `round_robin` | `least_recently_used`)
 //! with prompt-cache `sticky_session` affinity and failover deduplication.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 
 use hya_bundle_sdk::provider_account_pool_exhausted;
 use hya_bundle_sdk::wire::bundle::{
@@ -13,7 +13,26 @@ use crate::config::{EffectivePolicy, PoolMode, SwitchConfig};
 use crate::health::{PendingOp, PersistedPoolState};
 
 const MAX_STICKY_ENTRIES: usize = 1024;
-const MAX_RECORDED_FAILURE_ATTEMPTS: usize = 2048;
+const MAX_RECORDED_FAILURE_ATTEMPTS: usize = 65_536;
+const MAX_COMPLETED_FAILURE_ATTEMPTS: usize = 4_096;
+const ATTEMPT_DEDUP_TTL_MS: u64 = 3_600_000;
+
+/// Origin of a failure notification for an `attempt_id`.
+///
+/// Each failed provider attempt produces at most two notifications:
+/// - `SelectLastError`: synchronous retry hook `provider.select_account(last_error)`
+/// - `AttemptConduit`: asynchronous `provider.attempt` observe conduit
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailureSource {
+    SelectLastError,
+    AttemptConduit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RecordedFailureAttempt {
+    recorded_at_ms: u64,
+    source: FailureSource,
+}
 
 /// Core in-memory pool engine combining persisted health/overrides with ephemeral
 /// session stickiness, LRU dispatch reservation, and round-robin cursors.
@@ -40,10 +59,25 @@ pub struct PoolEngine {
     /// `least_recently_used` dispatches spread across idle accounts instead of clustering.
     last_selected: HashMap<(String, String), (u64, u64)>,
     select_seq: u64,
-    /// Bounded FIFO set of `attempt_id`s whose failure has already been recorded so both
-    /// `provider.select_account(last_error)` and `provider.attempt` record each attempt strictly once.
-    recorded_failure_attempts: HashSet<String>,
-    recorded_failure_order: VecDeque<String>,
+    /// Active unpaired failure attempts (`attempt_id -> (recorded_at_ms, first_source)`).
+    ///
+    /// Once both distinct sources (`SelectLastError` and `AttemptConduit`) have observed an
+    /// `attempt_id`, the entry is removed immediately so paired retries consume zero long-term
+    /// slots. Unpaired single-sided failures (terminal errors, `mid_stream_error`) expire after
+    /// `ATTEMPT_DEDUP_TTL_MS` and are capped at `MAX_RECORDED_FAILURE_ATTEMPTS`.
+    recorded_failure_attempts: HashMap<String, RecordedFailureAttempt>,
+    /// Insertion-ordered queues per first-seen source for O(1) amortized TTL expiry and
+    /// capacity eviction (preferring unpaired conduit entries over active retry hooks).
+    recorded_select_order: VecDeque<String>,
+    recorded_conduit_order: VecDeque<String>,
+    /// Small bounded guard for recently paired `attempt_id`s to absorb stray duplicate
+    /// deliveries without consuming capacity in `recorded_failure_attempts`.
+    completed_failure_attempts: HashMap<String, u64>,
+    completed_failure_order: VecDeque<String>,
+    /// High-water timestamp of the newest entry ever evicted strictly due to capacity pressure
+    /// (above `MAX_RECORDED_FAILURE_ATTEMPTS` live unpaired attempts within `ATTEMPT_DEDUP_TTL_MS`),
+    /// guarding against stale out-of-order observations from before the eviction horizon.
+    oldest_tracked_failure_ms: Option<u64>,
 }
 
 impl PoolEngine {
@@ -56,6 +90,18 @@ impl PoolEngine {
     #[cfg(test)]
     pub fn pending_ops_len(&self) -> usize {
         self.pending_ops.len()
+    }
+
+    /// Number of currently tracked unpaired failure `attempt_id`s (useful for tests/diagnostics).
+    #[cfg(test)]
+    pub fn active_failure_dedup_len(&self) -> usize {
+        self.recorded_failure_attempts.len()
+    }
+
+    /// High-water eviction timestamp set only when capacity overflow evicts a live entry.
+    #[cfg(test)]
+    pub fn oldest_tracked_failure_ms(&self) -> Option<u64> {
+        self.oldest_tracked_failure_ms
     }
 
     /// Apply a mutation immediately to the in-memory state and append it to the pending op log.
@@ -92,25 +138,203 @@ impl PoolEngine {
         }
     }
 
-    /// Atomically claim a failure `attempt_id` for recording.
+    /// Atomically claim a failure `attempt_id` from `source` for recording at `now_ms`.
     ///
-    /// Returns `true` if this failure has not been recorded yet (and marks it recorded),
-    /// or `false` if this exact `attempt_id` was already applied.
-    fn claim_failure_attempt(&mut self, attempt_id: &str) -> bool {
+    /// Returns `true` if this failure has not been recorded yet (and tracks it), or `false` if
+    /// this exact `attempt_id` was already applied (or is stale past a capacity-eviction horizon).
+    ///
+    /// Two-layer bounded deduplication:
+    /// 1. Active unpaired attempts (`recorded_failure_attempts`) hold up to
+    ///    `MAX_RECORDED_FAILURE_ATTEMPTS` (65,536) entries and expire entries only once older
+    ///    than `ATTEMPT_DEDUP_TTL_MS` (1 hour). When the second distinct source arrives for an
+    ///    `attempt_id`, the pair completes and its entry is immediately removed from the active
+    ///    table (moved to the small bounded `completed_failure_attempts` guard for stray
+    ///    duplicate deliveries).
+    /// 2. If capacity-based eviction ever occurs (more than 65,536 live unpaired failures within
+    ///    1 hour), unpaired `AttemptConduit` entries are evicted before active `SelectLastError`
+    ///    retries, and `oldest_tracked_failure_ms` advances to guard against stale observations.
+    fn claim_failure_attempt(
+        &mut self,
+        attempt_id: &str,
+        source: FailureSource,
+        now_ms: u64,
+    ) -> bool {
         if attempt_id.is_empty() {
             return true;
         }
-        if !self.recorded_failure_attempts.insert(attempt_id.to_owned()) {
+
+        self.prune_expired_failure_attempts(now_ms);
+
+        if self.completed_failure_attempts.contains_key(attempt_id) {
             return false;
         }
-        self.recorded_failure_order.push_back(attempt_id.to_owned());
-        while self.recorded_failure_order.len() > MAX_RECORDED_FAILURE_ATTEMPTS {
-            if let Some(evicted) = self.recorded_failure_order.pop_front() {
-                self.recorded_failure_attempts.remove(&evicted);
+
+        if let Some(&existing) = self.recorded_failure_attempts.get(attempt_id) {
+            if existing.source != source {
+                // Both distinct sources have now observed this attempt: remove from the active
+                // dedup table immediately so paired retries consume zero long-term capacity.
+                self.recorded_failure_attempts.remove(attempt_id);
+                self.record_completed_failure_attempt(attempt_id, now_ms);
+            }
+            return false;
+        }
+
+        if self
+            .oldest_tracked_failure_ms
+            .is_some_and(|watermark| now_ms < watermark)
+        {
+            return false;
+        }
+
+        while self.recorded_failure_attempts.len() >= MAX_RECORDED_FAILURE_ATTEMPTS {
+            let evicted_ts = Self::evict_oldest_from_queue(
+                &mut self.recorded_conduit_order,
+                &mut self.recorded_failure_attempts,
+                FailureSource::AttemptConduit,
+            )
+            .or_else(|| {
+                Self::evict_oldest_from_queue(
+                    &mut self.recorded_select_order,
+                    &mut self.recorded_failure_attempts,
+                    FailureSource::SelectLastError,
+                )
+            });
+            if let Some(ts) = evicted_ts {
+                self.oldest_tracked_failure_ms = Some(
+                    self.oldest_tracked_failure_ms
+                        .map_or(ts, |prev| prev.max(ts)),
+                );
+            } else {
+                // Defensive fallback: unreachable as long as every live key is queued.
+                self.recorded_failure_attempts.clear();
+                break;
+            }
+        }
+
+        let owned = attempt_id.to_owned();
+        self.recorded_failure_attempts.insert(
+            owned.clone(),
+            RecordedFailureAttempt {
+                recorded_at_ms: now_ms,
+                source,
+            },
+        );
+        match source {
+            FailureSource::SelectLastError => {
+                self.recorded_select_order.push_back(owned);
+                Self::compact_order_queue(
+                    &mut self.recorded_select_order,
+                    &self.recorded_failure_attempts,
+                    FailureSource::SelectLastError,
+                );
+            }
+            FailureSource::AttemptConduit => {
+                self.recorded_conduit_order.push_back(owned);
+                Self::compact_order_queue(
+                    &mut self.recorded_conduit_order,
+                    &self.recorded_failure_attempts,
+                    FailureSource::AttemptConduit,
+                );
             }
         }
         true
     }
+
+    fn prune_expired_failure_attempts(&mut self, now_ms: u64) {
+        Self::prune_expired_queue(
+            &mut self.recorded_select_order,
+            &mut self.recorded_failure_attempts,
+            FailureSource::SelectLastError,
+            now_ms,
+        );
+        Self::prune_expired_queue(
+            &mut self.recorded_conduit_order,
+            &mut self.recorded_failure_attempts,
+            FailureSource::AttemptConduit,
+            now_ms,
+        );
+        while let Some(front) = self.completed_failure_order.front() {
+            match self.completed_failure_attempts.get(front) {
+                Some(&completed_at_ms)
+                    if now_ms.saturating_sub(completed_at_ms) < ATTEMPT_DEDUP_TTL_MS =>
+                {
+                    break;
+                }
+                _ => {
+                    if let Some(id) = self.completed_failure_order.pop_front() {
+                        self.completed_failure_attempts.remove(&id);
+                    }
+                }
+            }
+        }
+    }
+
+    fn prune_expired_queue(
+        queue: &mut VecDeque<String>,
+        live: &mut HashMap<String, RecordedFailureAttempt>,
+        source: FailureSource,
+        now_ms: u64,
+    ) {
+        while let Some(front) = queue.front() {
+            match live.get(front) {
+                Some(entry) if entry.source == source => {
+                    if now_ms.saturating_sub(entry.recorded_at_ms) >= ATTEMPT_DEDUP_TTL_MS {
+                        if let Some(id) = queue.pop_front() {
+                            live.remove(&id);
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                _ => {
+                    // Already paired and removed early; skip lazily.
+                    queue.pop_front();
+                }
+            }
+        }
+    }
+
+    fn evict_oldest_from_queue(
+        queue: &mut VecDeque<String>,
+        live: &mut HashMap<String, RecordedFailureAttempt>,
+        source: FailureSource,
+    ) -> Option<u64> {
+        while let Some(id) = queue.pop_front() {
+            if live.get(&id).is_some_and(|entry| entry.source == source)
+                && let Some(removed) = live.remove(&id)
+            {
+                return Some(removed.recorded_at_ms);
+            }
+        }
+        None
+    }
+
+    fn compact_order_queue(
+        queue: &mut VecDeque<String>,
+        live: &HashMap<String, RecordedFailureAttempt>,
+        source: FailureSource,
+    ) {
+        let limit = live.len().saturating_mul(2).max(1024);
+        if queue.len() > limit {
+            queue.retain(|id| live.get(id).is_some_and(|entry| entry.source == source));
+        }
+    }
+
+    fn record_completed_failure_attempt(&mut self, attempt_id: &str, now_ms: u64) {
+        if self.completed_failure_attempts.contains_key(attempt_id) {
+            return;
+        }
+        while self.completed_failure_order.len() >= MAX_COMPLETED_FAILURE_ATTEMPTS {
+            if let Some(evicted) = self.completed_failure_order.pop_front() {
+                self.completed_failure_attempts.remove(&evicted);
+            }
+        }
+        let owned = attempt_id.to_owned();
+        self.completed_failure_attempts
+            .insert(owned.clone(), now_ms);
+        self.completed_failure_order.push_back(owned);
+    }
+
     /// Whether `candidate` matches a user-supplied reference (by `account_id` or `label`).
     pub fn matches_ref(candidate: &AccountCandidate, reference: &str) -> bool {
         candidate.account_id == reference
@@ -216,7 +440,7 @@ impl PoolEngine {
             && let (Some(prev_acct), Some(err)) =
                 (input.tried_accounts.last(), input.last_error.as_ref())
         {
-            if self.claim_failure_attempt(&err.attempt_id) {
+            if self.claim_failure_attempt(&err.attempt_id, FailureSource::SelectLastError, now_ms) {
                 self.record_op(PendingOp::RecordFailure {
                     provider: input.provider.clone(),
                     account_id: prev_acct.clone(),
@@ -373,7 +597,11 @@ impl PoolEngine {
                 if !obs.root_session.is_empty() {
                     self.clear_sticky_if_matches(&obs.root_session, &obs.provider, &obs.account_id);
                 }
-                if !self.claim_failure_attempt(&obs.attempt_id) {
+                if !self.claim_failure_attempt(
+                    &obs.attempt_id,
+                    FailureSource::AttemptConduit,
+                    now_ms,
+                ) {
                     // Already recorded synchronously in `select_account(attempt > 0)`.
                     // Still fill in latency_ms if we didn't have it yet.
                     let needs_latency = obs.latency_ms > 0
@@ -409,7 +637,11 @@ impl PoolEngine {
                 if !obs.root_session.is_empty() {
                     self.clear_sticky_if_matches(&obs.root_session, &obs.provider, &obs.account_id);
                 }
-                if !self.claim_failure_attempt(&obs.attempt_id) {
+                if !self.claim_failure_attempt(
+                    &obs.attempt_id,
+                    FailureSource::AttemptConduit,
+                    now_ms,
+                ) {
                     return false;
                 }
                 self.record_op(PendingOp::RecordFailure {
@@ -1244,5 +1476,377 @@ mod tests {
         assert!(engine.state.account("anthropic", "1").is_none());
         assert!(engine.state.account("anthropic", "2").is_none());
         assert!(engine.state.account("anthropic", "3").is_none());
+    }
+
+    #[test]
+    fn delayed_attempt_observation_deduplicates_after_over_3000_intervening_failures() {
+        let mut engine = PoolEngine::default();
+        let candidates = vec![
+            cand("1", Some("primary"), true),
+            cand("2", Some("backup"), false),
+        ];
+
+        // Attempt #1 fails on account `1` and is first reported synchronously via select_account.
+        let err_1 = ProviderAttemptError {
+            error_class: "rate_limited".into(),
+            http_status: Some(429),
+            retry_after_secs: Some(60),
+            message: "rate limited".into(),
+            attempt_id: "att-1".into(),
+        };
+        let (_, changed) = engine.select_account(
+            Some("sess_1"),
+            &select_input(
+                "sess_1",
+                "mock",
+                candidates.clone(),
+                1,
+                vec!["1"],
+                Some(err_1),
+            ),
+            1_000,
+        );
+        assert!(changed);
+        assert_eq!(engine.active_failure_dedup_len(), 1);
+        assert_eq!(engine.state.account("mock", "1").unwrap().total_errors, 1);
+
+        // Interleave 3,500 distinct failures on account `2` before `att-1`'s conduit arrives:
+        // - 1,000 paired retries (must self-clean immediately from the active dedup table)
+        // - 2,500 unpaired terminal failures (exceeds old 2,048 cap on unpaired entries alone)
+        for i in 0..1_000u64 {
+            let att_id = format!("att-paired-{i}");
+            let ts = 1_001 + i;
+            let err = ProviderAttemptError {
+                error_class: "rate_limited".into(),
+                http_status: Some(429),
+                retry_after_secs: Some(5),
+                message: "rate limited".into(),
+                attempt_id: att_id.clone(),
+            };
+            let (_, ch) = engine.select_account(
+                Some("sess_other"),
+                &select_input(
+                    "sess_other",
+                    "mock",
+                    candidates.clone(),
+                    1,
+                    vec!["2"],
+                    Some(err),
+                ),
+                ts,
+            );
+            assert!(ch);
+            engine.observe_attempt(
+                &ProviderAttemptObservation {
+                    root_session: "sess_other".into(),
+                    agent: Some("main".into()),
+                    provider: "mock".into(),
+                    model: "mock/test".into(),
+                    account_id: "2".into(),
+                    outcome: "error".into(),
+                    http_status: Some(429),
+                    retry_after_secs: Some(5),
+                    latency_ms: 10,
+                    input_tokens: None,
+                    output_tokens: None,
+                    error_class: Some("rate_limited".into()),
+                    attempt_id: att_id,
+                },
+                ts,
+            );
+        }
+        // All 1,000 paired retries self-cleaned; only `att-1` remains active.
+        assert_eq!(engine.active_failure_dedup_len(), 1);
+
+        for i in 0..2_500u64 {
+            let outcome = if i % 2 == 0 {
+                "error"
+            } else {
+                "mid_stream_error"
+            };
+            engine.observe_attempt(
+                &ProviderAttemptObservation {
+                    root_session: "sess_burst".into(),
+                    agent: Some("main".into()),
+                    provider: "mock".into(),
+                    model: "mock/test".into(),
+                    account_id: "2".into(),
+                    outcome: outcome.into(),
+                    http_status: Some(503),
+                    retry_after_secs: None,
+                    latency_ms: 15,
+                    input_tokens: None,
+                    output_tokens: None,
+                    error_class: Some("server_error".into()),
+                    attempt_id: format!("att-unpaired-{i}"),
+                },
+                3_000 + i,
+            );
+        }
+        assert_eq!(engine.active_failure_dedup_len(), 2_501);
+        assert_eq!(engine.oldest_tracked_failure_ms(), None);
+
+        // Now deliver the delayed `provider.attempt` conduit observation for `att-1`.
+        let latency_backfilled = engine.observe_attempt(
+            &ProviderAttemptObservation {
+                root_session: "sess_1".into(),
+                agent: Some("main".into()),
+                provider: "mock".into(),
+                model: "mock/test".into(),
+                account_id: "1".into(),
+                outcome: "error".into(),
+                http_status: Some(429),
+                retry_after_secs: Some(60),
+                latency_ms: 77,
+                input_tokens: None,
+                output_tokens: None,
+                error_class: Some("rate_limited".into()),
+                attempt_id: "att-1".into(),
+            },
+            10_000,
+        );
+        // Latency was backfilled, but the failure itself was NOT double-counted.
+        assert!(latency_backfilled);
+        let h1 = engine.state.account("mock", "1").unwrap();
+        assert_eq!(h1.consecutive_429, 1);
+        assert_eq!(h1.total_errors, 1);
+        assert_eq!(h1.total_requests, 1);
+        assert_eq!(h1.last_latency_ms, Some(77));
+        // `att-1` completed pairing and was removed from the active dedup table.
+        assert_eq!(engine.active_failure_dedup_len(), 2_500);
+
+        // Even a stray 3rd duplicate conduit delivery for `att-1` is still suppressed.
+        let dup_changed = engine.observe_attempt(
+            &ProviderAttemptObservation {
+                root_session: "sess_1".into(),
+                agent: Some("main".into()),
+                provider: "mock".into(),
+                model: "mock/test".into(),
+                account_id: "1".into(),
+                outcome: "error".into(),
+                http_status: Some(429),
+                retry_after_secs: Some(60),
+                latency_ms: 77,
+                input_tokens: None,
+                output_tokens: None,
+                error_class: Some("rate_limited".into()),
+                attempt_id: "att-1".into(),
+            },
+            10_001,
+        );
+        assert!(!dup_changed);
+        let h1 = engine.state.account("mock", "1").unwrap();
+        assert_eq!(h1.consecutive_429, 1);
+        assert_eq!(h1.total_errors, 1);
+        assert_eq!(h1.total_requests, 1);
+    }
+
+    #[test]
+    fn paired_retries_self_clean_and_unpaired_failures_expire_only_after_ttl() {
+        let mut engine = PoolEngine::default();
+        let candidates = vec![
+            cand("1", Some("primary"), true),
+            cand("2", Some("backup"), false),
+        ];
+
+        // Duplicate from the same source before the partner arrives must NOT remove the entry.
+        let err = ProviderAttemptError {
+            error_class: "rate_limited".into(),
+            http_status: Some(429),
+            retry_after_secs: Some(30),
+            message: "rate limited".into(),
+            attempt_id: "att-same-src".into(),
+        };
+        assert!(
+            engine
+                .select_account(
+                    Some("s1"),
+                    &select_input(
+                        "s1",
+                        "mock",
+                        candidates.clone(),
+                        1,
+                        vec!["1"],
+                        Some(err.clone())
+                    ),
+                    1_000,
+                )
+                .1
+        );
+        assert!(
+            !engine
+                .select_account(
+                    Some("s1"),
+                    &select_input("s1", "mock", candidates.clone(), 1, vec!["1"], Some(err)),
+                    1_010,
+                )
+                .1
+        );
+        assert_eq!(engine.active_failure_dedup_len(), 1);
+
+        // Partner conduit arrives -> deduplicated and removed from active table.
+        engine.observe_attempt(
+            &ProviderAttemptObservation {
+                root_session: "s1".into(),
+                agent: Some("main".into()),
+                provider: "mock".into(),
+                model: "mock/test".into(),
+                account_id: "1".into(),
+                outcome: "error".into(),
+                http_status: Some(429),
+                retry_after_secs: Some(30),
+                latency_ms: 25,
+                input_tokens: None,
+                output_tokens: None,
+                error_class: Some("rate_limited".into()),
+                attempt_id: "att-same-src".into(),
+            },
+            1_020,
+        );
+        assert_eq!(engine.active_failure_dedup_len(), 0);
+        assert_eq!(engine.state.account("mock", "1").unwrap().total_errors, 1);
+
+        // Unpaired terminal failure stays tracked until ATTEMPT_DEDUP_TTL_MS elapses.
+        assert!(engine.observe_attempt(
+            &ProviderAttemptObservation {
+                root_session: "s2".into(),
+                agent: Some("main".into()),
+                provider: "mock".into(),
+                model: "mock/test".into(),
+                account_id: "2".into(),
+                outcome: "mid_stream_error".into(),
+                http_status: Some(502),
+                retry_after_secs: None,
+                latency_ms: 30,
+                input_tokens: None,
+                output_tokens: None,
+                error_class: Some("server_error".into()),
+                attempt_id: "att-terminal".into(),
+            },
+            5_000,
+        ));
+        assert_eq!(engine.active_failure_dedup_len(), 1);
+
+        // 1ms before TTL expiry: duplicate is still deduplicated.
+        assert!(!engine.observe_attempt(
+            &ProviderAttemptObservation {
+                root_session: "s2".into(),
+                agent: Some("main".into()),
+                provider: "mock".into(),
+                model: "mock/test".into(),
+                account_id: "2".into(),
+                outcome: "mid_stream_error".into(),
+                http_status: Some(502),
+                retry_after_secs: None,
+                latency_ms: 30,
+                input_tokens: None,
+                output_tokens: None,
+                error_class: Some("server_error".into()),
+                attempt_id: "att-terminal".into(),
+            },
+            5_000 + ATTEMPT_DEDUP_TTL_MS - 1,
+        ));
+        assert_eq!(engine.active_failure_dedup_len(), 1);
+
+        // Once ATTEMPT_DEDUP_TTL_MS has elapsed, pruning cleans up the expired unpaired entry.
+        assert!(engine.observe_attempt(
+            &ProviderAttemptObservation {
+                root_session: "s3".into(),
+                agent: Some("main".into()),
+                provider: "mock".into(),
+                model: "mock/test".into(),
+                account_id: "2".into(),
+                outcome: "mid_stream_error".into(),
+                http_status: Some(502),
+                retry_after_secs: None,
+                latency_ms: 30,
+                input_tokens: None,
+                output_tokens: None,
+                error_class: Some("server_error".into()),
+                attempt_id: "att-fresh".into(),
+            },
+            5_000 + ATTEMPT_DEDUP_TTL_MS,
+        ));
+        assert_eq!(engine.active_failure_dedup_len(), 1);
+    }
+
+    #[test]
+    fn capacity_overflow_protects_active_retries_and_tracks_eviction_watermark() {
+        let mut engine = PoolEngine::default();
+        let candidates = vec![
+            cand("1", Some("primary"), true),
+            cand("2", Some("backup"), false),
+        ];
+
+        // Active retry starts via select_account(last_error) at t = 10_000.
+        let err = ProviderAttemptError {
+            error_class: "rate_limited".into(),
+            http_status: Some(429),
+            retry_after_secs: Some(60),
+            message: "rate limited".into(),
+            attempt_id: "att-active-retry".into(),
+        };
+        assert!(
+            engine
+                .select_account(
+                    Some("s_retry"),
+                    &select_input("s_retry", "mock", candidates, 1, vec!["1"], Some(err)),
+                    10_000,
+                )
+                .1
+        );
+
+        // Flood more than MAX_RECORDED_FAILURE_ATTEMPTS unpaired terminal failures within 1 hour.
+        let flood_count = (MAX_RECORDED_FAILURE_ATTEMPTS as u64) + 100;
+        for i in 0..flood_count {
+            let att_id = format!("att-flood-{i}");
+            assert!(engine.claim_failure_attempt(
+                &att_id,
+                FailureSource::AttemptConduit,
+                10_001 + i,
+            ));
+        }
+
+        // Table stays strictly bounded and tracks the capacity-eviction watermark.
+        assert_eq!(
+            engine.active_failure_dedup_len(),
+            MAX_RECORDED_FAILURE_ATTEMPTS
+        );
+        let watermark = engine
+            .oldest_tracked_failure_ms()
+            .expect("capacity eviction must set oldest_tracked_failure_ms");
+        assert!(watermark >= 10_001);
+
+        // A stale backdated observation predating the eviction horizon is rejected.
+        assert!(!engine.claim_failure_attempt(
+            "att-stale-before-watermark",
+            FailureSource::AttemptConduit,
+            watermark - 1,
+        ));
+
+        // Unpaired conduit evictions NEVER evicted the active SelectLastError retry!
+        engine.observe_attempt(
+            &ProviderAttemptObservation {
+                root_session: "s_retry".into(),
+                agent: Some("main".into()),
+                provider: "mock".into(),
+                model: "mock/test".into(),
+                account_id: "1".into(),
+                outcome: "error".into(),
+                http_status: Some(429),
+                retry_after_secs: Some(60),
+                latency_ms: 55,
+                input_tokens: None,
+                output_tokens: None,
+                error_class: Some("rate_limited".into()),
+                attempt_id: "att-active-retry".into(),
+            },
+            10_001 + flood_count + 10,
+        );
+        let h1 = engine.state.account("mock", "1").unwrap();
+        assert_eq!(h1.consecutive_429, 1);
+        assert_eq!(h1.total_errors, 1);
+        assert_eq!(h1.total_requests, 1);
+        assert_eq!(h1.last_latency_ms, Some(55));
     }
 }
