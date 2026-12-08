@@ -1,0 +1,40 @@
+{
+  "schema_version": 2,
+  "id": "anyin233/switch",
+  "publisher": "anyin233",
+  "trust_tier": "local",
+  "homepage": "https://github.com/anyin233/hya-switch",
+  "versions": [
+    {
+      "version": "0.1.0",
+      "published_at": "2026-12-08T00:25:30Z",
+      "hya_version_req": ">=0.60.0",
+      "requires": [],
+      "runtime_kind": "native",
+      "artifacts": [
+        {
+          "target": "x86_64-unknown-linux-gnu",
+          "filename": "anyin233-switch-0.1.0-x86_64-unknown-linux-gnu.hyabundle",
+          "download_url": "https://github.com/anyin233/hya-switch/releases/download/v0.1.0/anyin233-switch-0.1.0-x86_64-unknown-linux-gnu.hyabundle",
+          "sha256": "08a48e15be429a2c6a279f983e3b306bcaffeb8782fcf60fc72c9db82873b118",
+          "size_bytes": 9976361,
+          "abi_major": 3,
+          "required_interfaces": [
+            {
+              "interface_id": 2,
+              "min_revision": 1
+            },
+            {
+              "interface_id": 6,
+              "min_revision": 1
+            },
+            {
+              "interface_id": 14,
+              "min_revision": 1
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
